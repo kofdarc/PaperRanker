@@ -683,6 +683,10 @@ artifacts/finetune/final"). `--ridge` (or `PAPERGRADER_RIDGE_ONLY=1`) forces the
 2. **The pinned tokenizer**, `spm.model` and `tokenizer_config.json` of `microsoft/deberta-v3-small` at
    revision `a59be8a`, in `artifacts/models/models--microsoft--deberta-v3-small/snapshots/<revision>/`
    (`pooled_finetune.py download` fetches it once) or next to the weights. Their hashes are checked too.
+   The folder that holds them also needs a `config.json`, which tells transformers which tokenizer to
+   build. Next to the weights, the weights' own `config.json` serves. If you copy the two files into the
+   snapshot folder by hand, copy the base model's `config.json` there too (`download` fetches it);
+   without it the tool falls back to the ridge with "Couldn't instantiate the backend tokenizer".
 3. **PyTorch, transformers and sentencepiece** (tested: torch 2.15.0 CPU build, transformers 5.24.1,
    sentencepiece 0.2.3). `requirements-nlp.txt` lists sentencepiece, and brings in PyTorch and
    transformers as dependencies of sentence-transformers, without pinning their versions or the CPU

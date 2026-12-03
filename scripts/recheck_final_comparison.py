@@ -9,7 +9,8 @@ It needs, on the reviewer's machine (none of it is in git):
   - artifacts/pooled/papers.jsonl, from `pooled_data.py join` and `pooled_data.py extract` (--papers to change);
   - artifacts/finetune/final/ with model.safetensors and config.json, the tested weights (--weights to change);
   - the pinned tokenizer (spm.model, tokenizer_config.json) beside the weights or where
-    `pooled_finetune.py download` puts it;
+    `pooled_finetune.py download` puts it; a hand-copied snapshot folder also needs the base
+    model's config.json, or transformers cannot build the tokenizer;
   - PyTorch, transformers and sentencepiece (CPU builds are enough; about two minutes for 271 papers).
 
 What it does:
