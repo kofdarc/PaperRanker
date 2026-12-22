@@ -17,17 +17,17 @@ paper text to outside AI services; see [Privacy](#privacy-and-limits).
 ## Start here
 
 > **🎬 Watch first: [the 3-minute film](https://drive.google.com/file/d/1uU0ArItb5rnzmpb5JJ8ehetvrrf_Q59a/view)**
-> (7 MB, plays in the browser): the problem, the data, the four models and the verdict. It is in the
-> same private Drive folder as the data below. Music: "Chill lofi inspired" by omfgdude (CC0).
+> (7 MB, plays in the browser): the problem, the data, the four models and the verdict. Music: "Chill lofi inspired" by omfgdude (CC0).
 
-> **Private data, for the course instructor:** the papers, the grades and the tested encoder weights are in
-> [this Google Drive folder](https://drive.google.com/drive/folders/1LfJbfw-50DIxZiC_dnsXH40TMC5ENYI1). [Check it in Google Colab](#check-it-in-google-colab) uses it.
+> **Private data:** the papers, the grades and the tested encoder weights are not linked here, because they
+> include student work. The course instructor gets access from the team.
+> [Check it in Google Colab](#check-it-in-google-colab) works without them by default.
 
 > **🧪 Try it online: [papers.mun.org.lb](https://papers.mun.org.lb)** (also at
 > [paperranker.onrender.com](https://paperranker.onrender.com)). Drop in one committee's position papers
 > (`.docx` and/or `.pdf`, at least two) and the page ranks them with the fine-tuned encoder (M4). Nothing to
-> install; the papers are deleted on the server once ranked. One real committee's papers and grades to try
-> it with are linked under [The hosted demo](#the-hosted-demo).
+> install; the papers are deleted on the server once ranked. To try it without papers of your own, use the
+> invented ones in `sample/2026/nine-seas-assembly`.
 
 **Where do I start?** The chairs of a Model UN committee grade every position paper by hand and often
 disagree; PaperRanker orders one committee's papers as a second opinion, so they know which papers to
@@ -250,7 +250,7 @@ The default run shows that the published numbers follow from the committed recor
 works on the synthetic sample; the switches show the model producing those results from the real papers.
 No setting runs `pooled_eval.py final` or `pooled_finetune.py confirm`.
 
-With a switch on, the private archives come from the [Google Drive folder](https://drive.google.com/drive/folders/1LfJbfw-50DIxZiC_dnsXH40TMC5ENYI1) shared with the instructor, added to
+With a switch on, the private archives come from a Google Drive folder that the team shares with the instructor directly, added to
 *My Drive* (right-click → Organize → Add shortcut) so that it reads:
 
 ```text
@@ -897,15 +897,14 @@ downloads them, with the pinned tokenizer files, from a private Hugging Face mod
 batch after ranking are `grade_app.py`'s own. Format points are left out (the fitted penalties are not
 deployed). Each batch's files reach the server, so do not upload papers you may not share.
 
-**Demo data.** One real committee, the Human Rights Council (HRC) of AUBMUNC 2026, is in
-[this Google Drive folder](https://drive.google.com/drive/folders/1ksktse2h9DhQkWzk69a4QXBOEFRg7vCu):
-`papers/` holds its 40 position papers, one Word file per country, and `grades.csv` the chairs' marks,
-120 rows (40 papers × 3 chairs), one row per chair and paper:
+**Demo data.** The ten invented papers in [`sample/2026/nine-seas-assembly`](sample/2026/nine-seas-assembly)
+can be dropped into the page. Real papers and marks are not linked here. To compare the ranking with chairs'
+marks, add your own `grades.csv`, one row per chair and paper:
 
 | Column | Meaning | Out of |
 |---|---|---|
 | `paper` | the paper's file name without `.docx` | |
-| `grader_id` | the chair, anonymised (`G010`, `G033`, `G034`) | |
+| `grader_id` | an anonymous code for the chair, such as `G010` | |
 | `crit1_intro` | introduction | 15 |
 | `crit2_national` | national policy | 20 |
 | `crit3_international` | international action | 20 |
@@ -1084,9 +1083,8 @@ data processing, model logic, evaluation and serving.
 - The encoder's weights live outside git. A machine without them ranks with the ridge, so two
   machines can rank the same committee differently; the first line of every output says which model
   ranked.
-- The private data folder linked under [Start here](#start-here) can be opened by anyone with the link.
-  It is meant for the course instructor only; many original files still carry the author's name in
-  their document properties.
+- The private data folder is meant for the course instructor only and is not linked here. Many original
+  files still carry the author's name in their document properties.
 - The meaning of the 2025 score (whether it includes penalties) is not confirmed with the
   conference secretariat.
 

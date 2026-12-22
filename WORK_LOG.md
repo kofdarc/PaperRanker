@@ -3592,3 +3592,14 @@ other organisations' names and emblems.
 
 You asked for it to go straight to `main`, without a pull request. Still open: both team members wrote
 this code, and the other one's agreement is not recorded here yet.
+
+### Links to student work removed from the README
+
+You asked for the public links to sensitive data to go. The README had two: the instructor's folder
+(all papers, the grades and the encoder weights) and a demo folder with one real committee's 40 papers
+and its chairs' marks. Both are gone, and the demo section now points to the invented sample. The film
+link stays, because the film is not student data.
+
+The trade-off is that the instructor can no longer reach the folder from the README and needs the link
+from the team. The old links are still in the Git history, so removing them here does not close the
+folders. Still open: restricting the sharing of both folders in Google Drive.
