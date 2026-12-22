@@ -3571,3 +3571,24 @@ Reading: the third grade moves a committee's order very little once two chairs h
 choice of which papers get it (disagreement, model, length or chance) makes no difference that this
 data can show. The recommendation is unchanged. The target contains the first two chairs' grades, as
 stated in the rules, so the level is high by construction; only the comparison between triggers is fair.
+
+## 23 December 2026
+
+### A licence for the repository
+
+You asked for a licence and said you did not mind which. The repository was public but had none, so
+others could read the code without permission to reuse it.
+
+I chose the GNU Affero General Public License v3.0. The first thought was MIT, because it is shorter
+and more permissive. The dependencies ruled it out as the clear choice: `text_pipeline.py`,
+`format_rules.py` and `coat_of_arms.py` import PyMuPDF, whose open-source edition is AGPL-3.0. An MIT
+label could make people think they can reuse the whole tool in closed software.
+
+The trade-off is that some companies avoid AGPL code. Moving to MIT later would mean replacing
+PyMuPDF and getting every contributor's agreement.
+
+The README says what the licence leaves out: the bundled fonts, the private papers and grades, and
+other organisations' names and emblems.
+
+You asked for it to go straight to `main`, without a pull request. Still open: both team members wrote
+this code, and the other one's agreement is not recorded here yet.

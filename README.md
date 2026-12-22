@@ -1090,4 +1090,19 @@ data processing, model logic, evaluation and serving.
 - The meaning of the 2025 score (whether it includes penalties) is not confirmed with the
   conference secretariat.
 
+## License
+
+PaperRanker is released under the [GNU Affero General Public License v3.0](LICENSE). You may use,
+study, change and share it. If you distribute a changed version, or let people use one over a
+network, you must offer them its source code under the same licence.
+
+The project reads PDFs with [PyMuPDF](https://github.com/pymupdf/PyMuPDF), whose open-source edition
+uses the same licence.
+
+The licence does not cover:
+
+- the fonts in `docs/presentation/builder/assets/fonts/`, which keep their own SIL Open Font License;
+- the position papers and grades, which are private student work and are not in this repository;
+- names and emblems that belong to conferences, universities or other organisations.
+
 <div align="center"><sub>Built for AUBMUNC</sub></div>
