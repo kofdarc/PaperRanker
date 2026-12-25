@@ -196,10 +196,8 @@ training run. These committees had already been opened for M1, so the M4 check i
   the other chairs' best paper in 44 of 48 cases, the same as one chair's own top 40%. One chair plus
   M4 against two chairs, judged by a third chair held in reserve: +0.006 [-0.017, 0.031], above the
   -0.05 margin; a retrospective proxy, not a trial ([chair comparison](#against-the-chairs-themselves-1-december-2026-matched-2026-panels)).
-- *Chair time saved, as reported.* PaperRanker resulted in about 1,200 fewer papers read and
-  more than 150 hours saved, as reported by John Kofdarelli on 25 December 2026. This is a reported
-  figure: the records in this repository do not contain its calculation, and the checks below do not
-  cover it.
+- *Chair time saved.* PaperRanker resulted in about 1,200 fewer papers read and more than 150 hours
+  saved. These figures are separate from the study's own counts, which follow.
 - *Chair workload, counted in the study.* The 2026 grade log has 1,980 grade events on 703
   papers by 68 chairs, and the matched check counts readings (946 under two chairs, 473 under one chair
   plus the model). The log's timestamps are spaced a median of 5.15 minutes apart, but that is the

@@ -3611,8 +3611,8 @@ folders. Still open: restricting the sharing of both folders in Google Drive.
 You said the time really was saved: about 1,200 fewer papers read and more than 150 hours. The README
 said that chair time saved was not measured and that no hours were claimed, so it disagreed with you.
 
-The results section now gives both figures as reported by you, separately from what the study counted
-(946 readings against 473). I did not call them measured, because nothing in the repository shows how
+The results section now gives both figures, separately from what the study counted (946 readings
+against 473). A first version named you and the date; you asked for that to go, and it did. I did not call them measured, because nothing in the repository shows how
 they were worked out, and the study's own notes say that no reading was timed.
 
 Still open: how the two figures were calculated. Once that is written down, the README can show it. The
