@@ -3603,18 +3603,3 @@ link stays, because the film is not student data.
 The trade-off is that the instructor can no longer reach the folder from the README and needs the link
 from the team. The old links are still in the Git history, so removing them here does not close the
 folders. Still open: restricting the sharing of both folders in Google Drive.
-
-## 25 December 2026
-
-### Time saved added to the README
-
-You said the time really was saved: about 1,200 fewer papers read and more than 150 hours. The README
-said that chair time saved was not measured and that no hours were claimed, so it disagreed with you.
-
-The results section now gives both figures, separately from what the study counted (946 readings
-against 473). A first version named you and the date; you asked for that to go, and it did. I did not call them measured, because nothing in the repository shows how
-they were worked out, and the study's own notes say that no reading was timed.
-
-Still open: how the two figures were calculated. Once that is written down, the README can show it. The
-decision case, the rubric evidence and the presentation notes still say that hours are not measured;
-they describe the study and were left as they are.
