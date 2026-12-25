@@ -196,11 +196,15 @@ training run. These committees had already been opened for M1, so the M4 check i
   the other chairs' best paper in 44 of 48 cases, the same as one chair's own top 40%. One chair plus
   M4 against two chairs, judged by a third chair held in reserve: +0.006 [-0.017, 0.031], above the
   -0.05 margin; a retrospective proxy, not a trial ([chair comparison](#against-the-chairs-themselves-1-december-2026-matched-2026-panels)).
-- *Chair workload, measured; chair time saved, not.* The 2026 grade log has 1,980 grade events on 703
+- *Chair time saved, as reported.* PaperRanker resulted in about 1,200 fewer papers read and
+  more than 150 hours saved, as reported by John Kofdarelli on 25 December 2026. This is a reported
+  figure: the records in this repository do not contain its calculation, and the checks below do not
+  cover it.
+- *Chair workload, counted in the study.* The 2026 grade log has 1,980 grade events on 703
   papers by 68 chairs, and the matched check counts readings (946 under two chairs, 473 under one chair
   plus the model). The log's timestamps are spaced a median of 5.15 minutes apart, but that is the
-  spacing of logged entries, not reading time, so no hours are claimed. The decision case keeps minutes
-  per reading as "TO MEASURE" at the next conference.
+  spacing of logged entries, not reading time, so the study itself gives no hours. The decision case
+  keeps minutes per reading as "TO MEASURE" at the next conference.
 - *Speed at the proposal's 1,500-word limit* (synthetic texts, M4): 1.12 s median and 1.31 s worst per
   paper once the model is loaded, but loading takes 9.69 s, so a cold start is about 11 s, over the
   10 s target; and M4 reads only the first 1,024 tokens, about 60% of a 1,500-word paper
