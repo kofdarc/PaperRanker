@@ -18,6 +18,7 @@ Two ways to flag: "rules" (any signal above its training quantile) and "detector
 k-th nearest training paper above epsilon, DBSCAN's noise rule from lecture C5). Pure functions only;
 no ranking-model code is used here.
 """
+from collections import Counter
 import json
 import math
 import re
@@ -75,24 +76,121 @@ def token_set(text):
     return frozenset(w.casefold() for w in words(text))
 
 
+def _min_intersection(size, cutoff):
+    """Smallest positive integer k such that k / size >= cutoff (exact under IEEE-754 division)."""
+    k = max(1, math.floor(cutoff * size) - 1)
+    while k < size and k / size < cutoff:
+        k += 1
+    return k
+
+
 def near_copy_share(sets, cutoff):
     """Share of items whose word set has Jaccard >= cutoff with another item's set."""
     n = len(sets)
     if n < 2:
         return 0.0
-    hit = [False] * n
-    sizes = [len(s) for s in sets]
-    for i in range(n):
-        for j in range(i + 1, n):
-            if hit[i] and hit[j]:
+    if cutoff <= 0.0:
+        return 1.0 if any(sets) else 0.0
+    if cutoff > 1.0:
+        return 0.0
+
+    # Deduplicate non-empty token sets: identical sets match each other (Jaccard = 1.0 >= cutoff),
+    # while one representative stays in the index so unique sets can still match against it.
+    counts = Counter(s if isinstance(s, frozenset) else frozenset(s) for s in sets if s)
+    if not counts:
+        return 0.0
+    unique_sets = sorted(counts, key=len)
+    m = len(unique_sets)
+    sizes = [len(s) for s in unique_sets]
+    weights = [counts[s] for s in unique_sets]
+    hit = [w >= 2 for w in weights]
+    if m < 2 or all(hit):
+        return sum(w for w, h in zip(weights, hit) if h) / n
+
+    # Exact AllPairs prefix filtering: order tokens globally by document frequency (rarest first).
+    # If |A & B| / |A | B| >= cutoff, then |A & B| >= k(|A|) and |A & B| >= k(|B|), so their earliest
+    # shared token lies in the first |A| - k(|A|) + 1 tokens of A AND the first |B| - k(|B|) + 1 of B.
+    df = Counter()
+    for s in unique_sets:
+        df.update(s)
+    rank = {tok: idx for idx, (tok, _) in enumerate(sorted(df.items(), key=lambda item: item[1]))}
+
+    unhit_postings = {}
+    hit_postings = {}
+    for i, s in enumerate(unique_sets):
+        size_i = sizes[i]
+        prefix_len = size_i - _min_intersection(size_i, cutoff) + 1
+        ordered = sorted(s, key=rank.__getitem__)
+        # Tokens with df == 1 occupy prefix slots (bounding remaining overlap) but cannot match another set.
+        prefix = [tok for tok in ordered[:prefix_len] if df[tok] > 1]
+        min_size = cutoff * size_i
+        seen = set()
+
+        # Check unhit candidates first so i can mark them hit even if hit[i] is already True.
+        for tok in prefix:
+            plist = unhit_postings.get(tok)
+            if not plist:
                 continue
-            small, large = sorted((sizes[i], sizes[j]))
-            if large == 0 or small < cutoff * large:  # Jaccard <= small / large
-                continue
-            inter = len(sets[i] & sets[j])
-            if inter / (sizes[i] + sizes[j] - inter) >= cutoff:
-                hit[i] = hit[j] = True
-    return sum(hit) / n
+            still_unhit = []
+            for j in plist:
+                if sizes[j] < min_size:
+                    continue
+                if hit[j]:
+                    hit_postings.setdefault(tok, []).append(j)
+                    continue
+                if j in seen:
+                    still_unhit.append(j)
+                    continue
+                seen.add(j)
+                inter = len(s & unique_sets[j])
+                if inter / (size_i + sizes[j] - inter) >= cutoff:
+                    hit[i] = hit[j] = True
+                    hit_postings.setdefault(tok, []).append(j)
+                else:
+                    still_unhit.append(j)
+            if still_unhit:
+                unhit_postings[tok] = still_unhit
+            else:
+                del unhit_postings[tok]
+
+        # If i is still unhit, scan already-hit candidates until the first match.
+        if not hit[i]:
+            for tok in prefix:
+                plist = hit_postings.get(tok)
+                if not plist:
+                    continue
+                alive = None
+                for idx, j in enumerate(plist):
+                    if sizes[j] < min_size:
+                        if alive is None:
+                            alive = plist[:idx]
+                        continue
+                    if alive is not None:
+                        alive.append(j)
+                    if j in seen:
+                        continue
+                    seen.add(j)
+                    inter = len(s & unique_sets[j])
+                    if inter / (size_i + sizes[j] - inter) >= cutoff:
+                        hit[i] = True
+                        if alive is not None:
+                            alive.extend(plist[idx + 1:])
+                            hit_postings[tok] = alive
+                        break
+                else:
+                    if alive is not None:
+                        if alive:
+                            hit_postings[tok] = alive
+                        else:
+                            del hit_postings[tok]
+                if hit[i]:
+                    break
+
+        target = hit_postings if hit[i] else unhit_postings
+        for tok in prefix:
+            target.setdefault(tok, []).append(i)
+
+    return sum(w for w, h in zip(weights, hit) if h) / n
 
 
 def reference_lines(references):

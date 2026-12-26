@@ -71,7 +71,7 @@ from IPython.display import display
 from scipy.linalg import eigh, solve
 from scipy.stats import pearsonr, rankdata
 
-for module, package in [("pypdf", "pypdf>=5"), ("docx", "python-docx")]:
+for module, package in [("pypdf", "pypdf>=5"), ("pymupdf", "pymupdf==2.2"), ("docx", "python-docx")]:
     if importlib.util.find_spec(module) is None:
         subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", package])
 
@@ -95,7 +95,8 @@ Word file so you can inspect the extraction safely. For scanned or image-only PD
 project's local OCR pipeline before exporting a reviewed dataset for this notebook.
 """)
 
-project_code("text_pipeline.py", "W", "normalize", "paragraph_text", "extract_docx", "extract_pdf",
+project_code("text_pipeline.py", "W", "normalize", "paragraph_text", "extract_docx", "EncryptedPdfError",
+             "open_pdf", "refuse_repaired", "extract_pdf",
              "Redactor", collapsed=True)
 sectioning = (ROOT / "sectioning.py").read_text(encoding="utf-8")
 code("# From sectioning.py\n" + sectioning, collapsed=True)

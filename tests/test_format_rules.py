@@ -1,13 +1,15 @@
+import re
 import tempfile
 import unittest
 from pathlib import Path
+from xml.etree import ElementTree as ET
 from zipfile import ZipFile
 
 import pymupdf
 
 import numpy as np
 
-from format_rules import CHECKS, deducted_points, emblem_box, fit_penalties, format_points, measure, pdf_checks, \
+from format_rules import CHECKS, NS, deducted_points, emblem_box, fit_penalties, format_points, measure, pdf_checks, \
     word_checks
 
 WNS = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
@@ -100,6 +102,60 @@ class WordCheckTests(unittest.TestCase):
         self.assertEqual((measure("278.00000000000006"), measure("1in"), measure("1.5pt", auto_line=True),
                           measure("abc")), (278.00000000000006, 1440, None, None))
 
+    def test_word_styles_caches_chains_and_resolves_inherited_and_character_styles(self):
+        styles = (
+            '<w:style w:type="paragraph" w:styleId="BasePara" w:default="1">'
+            '<w:pPr><w:jc w:val="both"/><w:spacing w:after="240" w:line="240" w:lineRule="auto"/></w:pPr>'
+            '<w:rPr><w:rFonts w:ascii="Times New Roman"/><w:sz w:val="24"/></w:rPr></w:style>'
+            '<w:style w:type="paragraph" w:styleId="ChildPara"><w:basedOn w:val="BasePara"/></w:style>'
+            '<w:style w:type="character" w:styleId="CharTimes">'
+            '<w:rPr><w:rFonts w:ascii="Times New Roman"/><w:sz w:val="24"/></w:rPr></w:style>'
+        )
+        ppr = '<w:pStyle w:val="ChildPara"/>'
+        rpr = '<w:rStyle w:val="CharTimes"/>'
+        body = "".join(paragraph(BODY, ppr=ppr, rpr=rpr) for _ in range(4))
+        with tempfile.TemporaryDirectory() as folder:
+            path = docx(folder, body, styles=styles)
+            result = word_checks(path)
+            with ZipFile(path) as archive:
+                from format_rules import WordStyles
+                ws = WordStyles(archive)
+                self.assertIs(ws.chain("ChildPara"), ws.chain("ChildPara"))
+                self.assertEqual(len(ws.chain("ChildPara")), 2)
+        for check in ("times_new_roman", "size_12", "single_spacing", "blank_line_between_paragraphs", "justified"):
+            self.assertIs(result[check], True, check)
+
+    def test_sizes_are_read_only_from_styles_that_body_text_uses(self):
+        for size in ("21.5", "12pt", ""):
+            unused = f'<w:style w:type="paragraph" w:styleId="Unused"><w:rPr><w:sz w:val="{size}"/></w:rPr></w:style>'
+            with self.subTest(size=size), tempfile.TemporaryDirectory() as folder:
+                self.assertEqual(word_checks(docx(folder, compliant_body(), styles=unused))["size_12_share"], 1)
+                # A style whose size every run overrides is not read either.
+                body = "".join(paragraph(BODY, ppr='<w:pStyle w:val="Unused"/>', rpr='<w:sz w:val="24"/>')
+                               for _ in range(4))
+                self.assertEqual(word_checks(docx(folder, body, styles=unused))["size_12_share"], 1)
+        with tempfile.TemporaryDirectory() as folder:  # used, it is still an error, as it always was
+            style = '<w:style w:type="paragraph" w:styleId="Used"><w:rPr><w:sz w:val="12pt"/></w:rPr></w:style>'
+            with self.assertRaises(ValueError):
+                word_checks(docx(folder, paragraph(BODY, ppr='<w:pStyle w:val="Used"/>'), styles=style))
+
+    def test_empty_size_and_empty_font_mean_words_built_in_defaults(self):
+        from format_rules import WordStyles
+        styles = ('<w:style w:type="paragraph" w:styleId="Big"><w:rPr><w:rFonts w:ascii="Arial"/><w:sz w:val="40"/>'
+                  '</w:rPr></w:style><w:style w:type="character" w:styleId="Empty"><w:rPr><w:rFonts w:ascii=""/>'
+                  '<w:sz w:val=""/></w:rPr></w:style>')
+        # The empty value counts as declared: it hides the style's Arial 20 pt instead of falling through to it.
+        for rpr in ('<w:rFonts w:ascii=""/><w:sz w:val=""/>', '<w:rStyle w:val="Empty"/>'):
+            with self.subTest(rpr=rpr), tempfile.TemporaryDirectory() as folder:
+                path = docx(folder, paragraph(BODY, ppr='<w:pStyle w:val="Big"/>', rpr=rpr), styles=styles)
+                result = word_checks(path)
+                self.assertEqual((result["times_new_roman_share"], result["size_12_share"]), (1, 0))
+                with ZipFile(path) as archive:
+                    resolver = WordStyles(archive)
+                    item = ET.fromstring(archive.read("word/document.xml")).findall(".//w:p", NS)[-1]
+                    run = item.find("w:r", NS)
+                    self.assertEqual((resolver.font(item, run), resolver.size(item, run)), ("Times New Roman", 10.0))
+
 
 class PdfAndScoreTests(unittest.TestCase):
     def pdf(self, folder, body_pages):
@@ -136,6 +192,53 @@ class PdfAndScoreTests(unittest.TestCase):
         self.assertIsNotNone(box)
         self.assertTrue(505 <= box.x0 <= 512 and 568 <= box.x1 <= 575)
         self.assertIsNone(emblem_box(text_only))
+        rawdict_vec = vector.get_textpage(flags=pymupdf.TEXTFLAGS_TEXT).extractRAWDICT()
+        rawdict_txt = text_only.get_textpage(flags=pymupdf.TEXTFLAGS_TEXT).extractRAWDICT()
+        self.assertEqual(emblem_box(vector, rawdict=rawdict_vec), box)
+        self.assertIsNone(emblem_box(text_only, rawdict=rawdict_txt))
+
+    def test_pdf_checks_builds_one_textpage_per_page_and_matches_cache(self):
+        from unittest import mock
+        from format_rules import extract_pdf_pages
+        sections = dict(resolutions="Some words. The final proposal ends here with funding and oversight.")
+        with tempfile.TemporaryDirectory() as folder:
+            path = self.pdf(folder, 1)  # 2 pages total
+            real_get_tp = pymupdf.Page.get_textpage
+            calls = []
+
+            def counting_tp(page_self, *args, **kwargs):
+                calls.append(page_self.number)
+                return real_get_tp(page_self, *args, **kwargs)
+
+            with mock.patch.object(pymupdf.Page, "get_textpage", counting_tp):
+                standalone = pdf_checks(path, sections)
+            self.assertEqual(len(calls), 2)
+            with pymupdf.open(path) as doc:
+                raw_pages, rawdict0, imginfo0 = extract_pdf_pages(doc)
+                cached = pdf_checks(path, sections, pdf_cache=(doc, raw_pages, rawdict0, imginfo0))
+            self.assertEqual(standalone, cached)
+
+    def test_superscript_letter_markers_do_not_join_the_word_before(self):
+        from format_rules import _joined, normalized
+        self.assertEqual(normalized(_joined("policy\u2071 co-\noperation \ufb01nance\u1d5b")), "policy cooperation finance")
+
+    def test_header_line_crossing_the_clip_edge_is_read_as_mupdf_clips_it(self):
+        from format_rules import HEADER_LABELS, _header_labels, _text_in_clip, extract_pdf_pages
+        document = pymupdf.open()
+        page = document.new_page()
+        page.insert_text((72, 60), "Country: X    Committee: Y")
+        page.insert_text((72, 300), "Topic: Z")
+        rawdict = extract_pdf_pages(document)[1]
+        x0, y0, x1, y1 = page.get_text("words")[-1][:4]
+        seen = set()
+        for step in range(-2, 24):
+            clip = pymupdf.Rect(0, 0, page.rect.width, y0 + step * (y1 - y0) / 20)
+            text = page.get_text(clip=clip)
+            expected = {key for key, pattern in HEADER_LABELS.items() if re.search(pattern, text, re.I)}
+            self.assertEqual(_header_labels(page, rawdict, clip), expected)
+            seen.add(("topic" in expected, "Topic" in _text_in_clip(rawdict, clip)))
+        # The sweep must include a position where the character boxes alone would give the wrong answer.
+        self.assertEqual(seen, {(False, False), (False, True), (True, True)})
 
     def test_points_average_known_checks_within_groups(self):
         row = dict(body_on_first_page=True, references_after_body=False, header_fields=True, image_top_right=True,

@@ -489,6 +489,9 @@ What the switch means in the tool:
   of 0.47 s per paper, 0.75 s at the 95th percentile and 3.9 s at most (the encoder's own part: 0.31,
   0.47 and 0.98 s), plus 5.9 s to load the model once, with 1.52 GB peak memory, against the 10-second
   limit ([timing_with_encoder.json](docs/runs/2026-11-27-finetuned-encoder/timing_with_encoder.json)).
+- **Compute device:** `--device` (`grade.py`, `grade_app.py`) or `PAPERGRADER_DEVICE` (also the API) takes `auto`,
+  `cpu`, `cuda` or `mps`; any other name stops the tool at startup. `auto`, the default, uses a GPU if there is
+  one and scores the committee again on the CPU if the GPU fails. The times above were measured on the CPU.
 - **Getting the weights:** they are not in the repository (568 MB); see [Quick start](#quick-start).
 
 Details: [docs/runs/2026-11-27-finetuned-encoder/](docs/runs/2026-11-27-finetuned-encoder/README.md).

@@ -48,6 +48,8 @@ class ApiTests(unittest.TestCase):
         self.assertEqual((body["trained_on_papers"], body["trained_on_committee_years"]), (1231, 40))
         self.assertFalse(body["format_points_available"])
         self.assertEqual(len(body["model_sha256"]), 64)
+        self.assertIn("device", body)
+        self.assertIsNone(body["device"])
 
     def test_a_committee_is_ranked_without_format_penalties(self):
         response = self.client.post("/rank", files=self.committee())

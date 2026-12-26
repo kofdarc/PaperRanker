@@ -2,10 +2,16 @@ from pathlib import Path
 import tempfile
 import unittest
 import json
+import re
 from zipfile import ZipFile
 
-from text_pipeline import Redactor, extract_docx, split_sections, compare_texts, quality_flags, refresh_sections, digest
+from text_pipeline import EncryptedPdfError, Redactor, extract_docx, extract_pdf, split_sections, compare_texts, quality_flags, refresh_sections, digest
 from papergrader import write_csv, CRITERIA
+
+
+def broken_page_tree(pdf):
+    """The same bytes with the page list pointing at an object that does not exist (same length, valid offsets)."""
+    return re.sub(rb'/Kids\s*\[[^\]]*\]', lambda match: b'/Kids[99 0 R]'.ljust(len(match[0])), pdf)
 
 
 class TextPipelineTests(unittest.TestCase):
@@ -189,6 +195,87 @@ class TextPipelineTests(unittest.TestCase):
             self.assertFalse(actual['training_ready'])
             self.assertEqual((out / 'training_ready.jsonl').read_text(), '')
             self.assertIn('Reviewed previous output', (out / 'review_decisions.csv').read_text())
+
+    def test_extract_pdf_reads_pages_and_rejects_damaged_html_and_encrypted(self):
+        import pymupdf
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            good = root / 'good.pdf'
+            doc = pymupdf.open()
+            doc.new_page().insert_text((72, 72), 'Page one text.')
+            doc.new_page().insert_text((72, 72), 'Page two text.')
+            doc.save(good)
+            doc.close()
+            text, pages, warnings = extract_pdf(good)
+            self.assertEqual(pages, 2)
+            self.assertEqual(text, 'Page one text.\n\nPage two text.')
+            self.assertGreaterEqual(warnings, 0)
+
+            scan = root / 'scan.pdf'
+            doc = pymupdf.open()
+            doc.new_page().draw_rect(pymupdf.Rect(72, 72, 200, 200), fill=(0.5, 0.5, 0.5))
+            doc.save(scan)
+            doc.close()
+            text, pages, _ = extract_pdf(scan)
+            self.assertEqual((text, pages), ('', 1))
+
+            owner_only = root / 'owner.pdf'
+            doc = pymupdf.open()
+            doc.new_page().insert_text((72, 72), 'Owner locked readable.')
+            doc.save(owner_only, encryption=pymupdf.PDF_ENCRYPT_AES_256, user_pw='', owner_pw='owner')
+            doc.close()
+            self.assertEqual(extract_pdf(owner_only)[0], 'Owner locked readable.')
+
+            encrypted = root / 'encrypted.pdf'
+            doc = pymupdf.open()
+            doc.new_page().insert_text((72, 72), 'User locked.')
+            doc.save(encrypted, encryption=pymupdf.PDF_ENCRYPT_AES_256, user_pw='secret', owner_pw='owner')
+            doc.close()
+
+            bad_html = root / 'html.pdf'
+            bad_html.write_bytes(b'<!DOCTYPE html>')
+            bad_trunc = root / 'trunc.pdf'
+            bad_trunc.write_bytes(b'%PDF-1.4\n1 0 obj')
+            bad_empty = root / 'empty.pdf'
+            bad_empty.write_bytes(b'')
+            for bad in (bad_html, bad_trunc, bad_empty):
+                with self.assertRaises(pymupdf.FileDataError):
+                    extract_pdf(bad)
+            with self.assertRaises(EncryptedPdfError):
+                extract_pdf(encrypted)
+
+    def test_extract_pdf_refuses_a_cut_off_pdf_that_mupdf_can_repair(self):
+        import pymupdf
+        doc = pymupdf.open()
+        for page in range(4):
+            sheet = doc.new_page()
+            for line in range(30):
+                sheet.insert_text((72, 72 + 20 * line), f'Page {page} line {line} of an invented paper.')
+        whole = doc.tobytes()
+        doc.close()
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'paper.pdf'
+            path.write_bytes(whole)
+            self.assertEqual(extract_pdf(path)[1], 4)
+            path.write_bytes(whole[:len(whole) // 2])
+            with pymupdf.open(path) as repaired:  # the trap: it opens, and some pages still have text
+                self.assertTrue(repaired.is_repaired)
+                self.assertTrue(any(page.get_text().strip() for page in repaired))
+            with self.assertRaises(pymupdf.FileDataError):
+                extract_pdf(path)
+            # A page tree that names a missing page raises MuPDF's own error type, which is no RuntimeError.
+            path.write_bytes(broken_page_tree(whole))
+            with self.assertRaises(pymupdf.FileDataError):
+                extract_pdf(path)
+            # An intact PDF with a slightly wrong startxref offset (still has %%EOF and pypdf reads all 4 pages)
+            # passes the second-opinion check instead of being falsely rejected as truncated.
+            corrupted_xref = re.sub(rb'startxref\s+\d+', b'startxref\n1', whole)
+            path.write_bytes(corrupted_xref)
+            with pymupdf.open(path) as repaired_intact:
+                self.assertTrue(repaired_intact.is_repaired)
+            text, pages, _ = extract_pdf(path)
+            self.assertEqual(pages, 4)
+            self.assertIn('Page 3 line 29 of an invented paper.', text)
 
 
 if __name__ == '__main__':

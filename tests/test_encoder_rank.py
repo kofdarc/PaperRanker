@@ -4,6 +4,7 @@ No GPU, no PyTorch and no real weights: the encoder is replaced by a stub scorer
 bytes whose SHA-256 is written into a temporary calibration file.
 """
 
+import ast
 import csv
 import hashlib
 import json
@@ -104,6 +105,128 @@ class ChoiceTests(Fixture):
     def test_a_missing_calibration_file_falls_back(self):
         ranker = encoder_rank.choose(self.weights, spec_path=self.root / "none.json", scorer=shortest_first)
         self.assertIn("calibration file", ranker.reason)
+
+    def test_resolve_device_and_single_pass_tokenization_and_device_metadata(self):
+        import importlib.util
+        if importlib.util.find_spec("torch") is None:
+            self.skipTest("torch is not installed")
+        import torch
+        import pooled_finetune
+        with mock.patch.dict(os.environ, {encoder_rank.ENV_DEVICE: "cpu"}):
+            self.assertEqual(str(encoder_rank.resolve_device()), "cpu")
+        with mock.patch.object(torch.cuda, "is_available", return_value=False):
+            with mock.patch.dict(os.environ, {encoder_rank.ENV_DEVICE: "cuda"}):
+                with self.assertRaises(RuntimeError):
+                    encoder_rank.resolve_device()
+            with mock.patch.dict(os.environ, {encoder_rank.ENV_DEVICE: "invalid"}):
+                with self.assertRaises(ValueError):
+                    encoder_rank.resolve_device()
+        with mock.patch.object(torch.cuda, "is_available", return_value=True):
+            self.assertEqual(str(encoder_rank.resolve_device("auto")), "cuda")
+
+        # Verify single-pass tokenization and device metadata recording inside Ranker._load()
+        calls = []
+
+        class StubTokenizer:
+            pad_token_id = 0
+
+            def __call__(self, text, **kwargs):
+                calls.append(kwargs)
+                return {"input_ids": [1, 2, 3]}
+
+        class StubModel:
+            def to(self, device):
+                self.moved_to = str(device)
+                return self
+
+            def eval(self):
+                return self
+
+        stub_model = StubModel()
+        ranker = encoder_rank.Ranker(spec=json.loads(self.spec.read_text(encoding="utf-8")),
+                                     folder=self.weights, tokenizer_folder=self.weights, device="cpu")
+        self.assertIsNone(ranker.describe()["device"])
+        with mock.patch.object(pooled_finetune, "load_tokenizer", return_value=StubTokenizer()), \
+                mock.patch.object(pooled_finetune, "load_model", return_value=stub_model), \
+                mock.patch.object(pooled_finetune, "score", side_effect=lambda m, ids, dev, pad: np.arange(len(ids), dtype=float)):
+            scorer = ranker._load()
+            ranker.loaded = True
+            out = scorer(["paper one", "paper two", "paper three"])
+        self.assertEqual(len(calls), 3)
+        self.assertTrue(all(c == {"truncation": True, "max_length": 1024} for c in calls))
+        self.assertEqual(stub_model.moved_to, "cpu")
+        self.assertEqual(ranker.describe()["device"], "cpu")
+        self.assertEqual(out.tolist(), [0.0, 1.0, 2.0])
+        ranker.fall_back("test")
+        self.assertIsNone(ranker.describe()["device"])
+
+
+class DeviceTests(Fixture):
+    def test_an_unknown_device_is_refused_before_anything_is_served(self):
+        import api
+        with self.assertRaisesRegex(ValueError, "unsupported device 'gpu'; expected one of auto, cpu, cuda, mps"):
+            encoder_rank.choose(self.weights, spec_path=self.spec, scorer=shortest_first, device="gpu")
+        with mock.patch.dict(os.environ, {encoder_rank.ENV_DEVICE: "gpu"}):
+            for force_ridge in (False, True):
+                with self.assertRaises(ValueError):
+                    api.create_app(format_run_path="no-such-file.json", force_ridge=force_ridge)
+        for device in encoder_rank.VALID_DEVICES + (" CPU ", "", None):
+            self.assertTrue(encoder_rank.choose(self.weights, spec_path=self.spec, scorer=shortest_first,
+                                                device=device).uses_encoder)
+
+    def run_with(self, load, device="auto", committees=1):
+        """assess() with Ranker._load replaced; load(device name) returns a scorer or raises, on a fake GPU."""
+        ranker = encoder_rank.Ranker(spec=json.loads(self.spec.read_text(encoding="utf-8")), device=device)
+        tried = []
+
+        def fake_load(asked=None):
+            name = asked or ranker._requested_device
+            ranker.device = "cuda" if name in ("auto", "cuda") else name
+            tried.append(ranker.device)
+            return load(ranker.device)
+        with mock.patch.object(ranker, "_load", side_effect=fake_load):
+            for _ in range(committees):
+                rows, _ = assess(self.papers, self.model, self.run, 70, 10, error=1, ranker=ranker)
+        return ranker, [r["paper"] for r in rows], tried
+
+    def test_auto_scores_again_on_the_cpu_when_the_gpu_fails(self):
+        def load_fails(device):
+            if device == "cuda":
+                raise RuntimeError("CUDA out of memory")
+            return shortest_first
+
+        def scoring_fails(device):
+            def scorer(texts):
+                raise RuntimeError("CUDA out of memory")
+            return scorer if device == "cuda" else shortest_first
+
+        def scores_are_nan(device):
+            return (lambda texts: [float("nan")] * len(texts)) if device == "cuda" else shortest_first
+        for load in (load_fails, scoring_fails, scores_are_nan):
+            with self.subTest(load=load.__name__):
+                ranker, order, tried = self.run_with(load, committees=2)
+                self.assertEqual(order, ["short", "mid", "long"])  # the encoder's order, not the ridge's
+                self.assertEqual(tried, ["cuda", "cpu"])  # the second committee goes straight to the CPU
+                self.assertTrue(ranker.uses_encoder)
+                self.assertEqual((ranker.describe()["device"], ranker.describe()["encoder_loaded"]), ("cpu", True))
+
+    def test_the_ridge_ranks_when_the_cpu_fails_too_or_the_gpu_was_asked_for(self):
+        def broken(device):
+            raise RuntimeError(f"no luck on {device}")
+        ranker, order, tried = self.run_with(broken)
+        self.assertEqual((order, tried), (["long", "mid", "short"], ["cuda", "cpu"]))
+        self.assertIn("on cuda, RuntimeError: no luck on cuda; on cpu, RuntimeError: no luck on cpu", ranker.reason)
+        for device in ("cuda", "cpu"):
+            ranker, order, tried = self.run_with(broken, device=device)
+            self.assertEqual((order, tried), (["long", "mid", "short"], [device]))
+            self.assertFalse(ranker.uses_encoder)
+
+    def test_scripts_that_record_the_cpu_load_the_encoder_on_the_cpu(self):
+        for name in ("recheck_final_comparison.py", "time_grading.py"):
+            tree = ast.parse((ROOT / "scripts" / name).read_text(encoding="utf-8"))
+            calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
+                     and isinstance(node.func, ast.Attribute) and node.func.attr == "_load"]
+            self.assertEqual([[arg.value for arg in call.args] for call in calls], [["cpu"]], name)
 
 
 class RankingTests(Fixture):

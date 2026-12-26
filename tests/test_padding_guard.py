@@ -61,6 +61,60 @@ class SignalTests(unittest.TestCase):
         changed = text.replace("kappa", "x1").replace("iota", "x2").replace("theta", "x3")
         self.assertEqual(pg.near_copy_share([pg.token_set(text), pg.token_set(changed)], pg.LEXICAL_CUTOFF), 0.0)
 
+    def test_near_copy_share_exact_parity_with_brute_force(self):
+        import random
+
+        def brute(sets, cutoff):
+            n = len(sets)
+            if n < 2:
+                return 0.0
+            hit = [False] * n
+            sizes = [len(s) for s in sets]
+            for i in range(n):
+                for j in range(i + 1, n):
+                    if hit[i] and hit[j]:
+                        continue
+                    small, large = sorted((sizes[i], sizes[j]))
+                    if large == 0 or small < cutoff * large:
+                        continue
+                    inter = len(sets[i] & sets[j])
+                    if inter / (sizes[i] + sizes[j] - inter) >= cutoff:
+                        hit[i] = hit[j] = True
+            return sum(hit) / n
+
+        # Edge cases: empty sets, mutable sets, duplicates matching a unique near-copy, float boundary cutoffs
+        edge_cases = [
+            ([], 0.8),
+            ([frozenset()], 0.8),
+            ([frozenset(), frozenset()], 0.0),
+            ([frozenset(), frozenset({"a"})], 0.0),
+            ([{"a", "b", "c", "d", "e"}, {"a", "b", "c", "d", "e"}, {"a", "b", "c", "d"}], 0.8),
+            ([frozenset(range(100)), frozenset(range(14))], 0.14),
+            ([frozenset(range(100)), frozenset(range(29))], 0.29),
+            ([frozenset({"a"}), frozenset({"a"})], 1.0),
+            ([frozenset({"a"}), frozenset({"a"})], 1.1),
+        ]
+        for sets, cutoff in edge_cases:
+            self.assertEqual(pg.near_copy_share(sets, cutoff), brute(sets, cutoff), (sets, cutoff))
+
+        rng = random.Random(490)
+        cutoffs = [0.0, 0.14, 0.29, 0.5, 0.6, 0.75, 0.8, 0.9, 1.0]
+        for _ in range(1000):
+            cutoff = rng.choice(cutoffs)
+            vocab = [f"w{k}" for k in range(rng.randint(1, 18))]
+            sets = []
+            for _ in range(rng.randint(0, 16)):
+                if sets and rng.random() < 0.25:
+                    base = set(rng.choice(sets))
+                    if base and rng.random() < 0.5:
+                        base.discard(rng.choice(tuple(base)))
+                    if rng.random() < 0.5:
+                        base.add(rng.choice(vocab))
+                    sets.append(frozenset(base))
+                else:
+                    sets.append(frozenset(rng.sample(vocab, rng.randint(0, min(10, len(vocab))))))
+            self.assertEqual(pg.near_copy_share(sets, cutoff), brute(sets, cutoff))
+
     def test_semantic_share_on_given_vectors(self):
         a, b, c = np.eye(3)
         close = (a + 0.2 * b) / np.linalg.norm(a + 0.2 * b)  # cosine 0.98 with a

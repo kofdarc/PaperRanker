@@ -245,7 +245,7 @@ def score(model, token_lists, device, pad_id):
     """Scores in full precision, one paper at a time, so no padding can touch a score."""
     import torch
     model.eval()
-    with torch.no_grad():
+    with torch.inference_mode():
         return np.array([float(forward(model, [tokens], device, pad_id)[0]) for tokens in token_lists])
 
 

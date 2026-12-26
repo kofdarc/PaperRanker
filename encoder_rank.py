@@ -21,6 +21,7 @@ and the model-versus-dais flag use the encoder's own typical error. Criterion ra
 ridge's criterion targets.
 """
 
+import gc
 import hashlib
 import importlib.util
 import json
@@ -34,6 +35,8 @@ DEFAULT_SPEC = "models/encoder_m4.json"
 TOKENIZER_CACHE = "artifacts/models/models--microsoft--deberta-v3-small/snapshots"
 ENV_FOLDER = "PAPERGRADER_ENCODER"
 ENV_RIDGE = "PAPERGRADER_RIDGE_ONLY"
+ENV_DEVICE = "PAPERGRADER_DEVICE"
+VALID_DEVICES = ("auto", "cpu", "cuda", "mps")
 LIBRARIES = ("torch", "transformers", "sentencepiece")
 TOKENIZER_FILES = ("spm.model", "tokenizer_config.json")
 
@@ -62,14 +65,53 @@ def hit_text(entry, note=""):
             f"committee-years{note}")
 
 
+def device_choice(requested=None):
+    """The device name asked for: requested, else $PAPERGRADER_DEVICE, else 'auto'. ValueError if unknown.
+
+    Checks the name only, without importing torch.
+    """
+    choice = (requested if requested is not None else os.environ.get(ENV_DEVICE) or "").strip().lower() or "auto"
+    if choice not in VALID_DEVICES:
+        raise ValueError(f"unsupported device {choice!r}; expected one of {', '.join(VALID_DEVICES)}")
+    return choice
+
+
+def resolve_device(requested=None):
+    """Select the PyTorch compute device from requested / $PAPERGRADER_DEVICE (default 'auto').
+
+    Imports torch only when called so ridge-only runs never import PyTorch.
+    """
+    import torch
+    choice = device_choice(requested)
+    if choice == "auto":
+        if torch.cuda.is_available():
+            return torch.device("cuda")
+        mps = getattr(torch.backends, "mps", None)
+        if mps is not None and mps.is_available():
+            return torch.device("mps")
+        return torch.device("cpu")
+    if choice == "cuda":
+        if not torch.cuda.is_available():
+            raise RuntimeError("CUDA device was requested, but torch.cuda.is_available() is False")
+        return torch.device("cuda")
+    if choice == "mps":
+        mps = getattr(torch.backends, "mps", None)
+        if mps is None or not mps.is_available():
+            raise RuntimeError("MPS device was requested, but torch.backends.mps.is_available() is False")
+        return torch.device("mps")
+    return torch.device("cpu")
+
+
 class Ranker:
     """The model that ranks: the encoder (spec set, reason None) or the ridge (reason says why)."""
 
-    def __init__(self, spec=None, folder=None, tokenizer_folder=None, scorer=None, reason=None):
+    def __init__(self, spec=None, folder=None, tokenizer_folder=None, scorer=None, reason=None, device=None):
         self.spec, self.folder, self.tokenizer_folder = spec, folder, tokenizer_folder
         self._scorer = scorer
         self.reason = reason
         self.loaded = scorer is not None
+        self._requested_device = device
+        self.device = None
 
     @property
     def uses_encoder(self):
@@ -115,40 +157,37 @@ class Ranker:
         """JSON-ready summary for the API and the page."""
         return dict(ranked_by=self.short, ranking_model=self.name, fallback_reason=None if self.uses_encoder
                     else self.reason, encoder_loaded=bool(self.uses_encoder and self.loaded),
-                    encoder_weights_sha256=self.spec["weights_sha256"] if self.uses_encoder else None)
+                    encoder_weights_sha256=self.spec["weights_sha256"] if self.uses_encoder else None,
+                    device=self.device if self.uses_encoder and self.loaded else None)
 
     def fall_back(self, reason):
         """Switch to the ridge for this and later runs, keeping the reason."""
-        self.reason, self._scorer, self.loaded = reason, None, False
+        self.reason, self._scorer, self.loaded, self.device = reason, None, False, None
 
-    def _load(self):
-        """Tokenizer and model, once, on the CPU, by pooled_finetune's own functions."""
+    def _load(self, device=None):
+        """Tokenizer and model, once, on the chosen device (auto: cuda/mps/cpu), float32, bs=1."""
         os.environ.setdefault("HF_HUB_OFFLINE", "1")
         os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
-        import torch
         try:  # the weight-loading progress bar is noise in a report or a server window
             from transformers.utils import logging as transformers_logging
             transformers_logging.disable_progress_bar()
         except ImportError:
             pass
-        from pooled_finetune import MAX_TOKENS, load_model, load_tokenizer, score, tokenize
+        from pooled_finetune import MAX_TOKENS, load_model, load_tokenizer, score
         if MAX_TOKENS != self.spec["max_tokens"]:
             raise ValueError(f"token limit {MAX_TOKENS} differs from the recorded {self.spec['max_tokens']}")
+        chosen = resolve_device(device if device is not None else self._requested_device)
+        self.device = str(chosen)  # set before loading, so a failed load still says which device it was on
         tokenizer = load_tokenizer(self.tokenizer_folder)
-        model = load_model(self.folder).to("cpu").eval()
-        device = torch.device("cpu")
+        model = load_model(self.folder).to(chosen).eval()
 
         def scorer(texts):
-            ids, _ = tokenize(tokenizer, texts)
-            return score(model, ids, device, tokenizer.pad_token_id)
+            ids = [tokenizer(text, truncation=True, max_length=MAX_TOKENS)["input_ids"] for text in texts]
+            return score(model, ids, chosen, tokenizer.pad_token_id)
         return scorer
 
-    def deviations(self, records):
-        """Total deviations in 2026 points for one committee's records, or None after falling back.
-
-        Each paper's body text (the four sections, as pooled_finetune.body_text builds it for training) is
-        scored one at a time; the scores are standardised within the committee and multiplied by the slope.
-        """
+    def _attempt(self, records):
+        """(one finite score per record, "") from the encoder, loaded on first use, or (None, what went wrong)."""
         from pooled_finetune import body_text
         try:
             if self._scorer is None:
@@ -157,17 +196,52 @@ class Ranker:
             raw = np.asarray(self._scorer([body_text(r["sections"]) for r in records]), dtype=float)
             if raw.shape != (len(records),) or not np.isfinite(raw).all():
                 raise ValueError("the encoder did not return one finite score per paper")
-        except Exception as error:  # any failure: rank with the ridge and say why
-            self.fall_back(f"the encoder could not score this committee ({type(error).__name__}: {error})")
+            return raw, ""
+        except Exception as error:
+            return None, f"{type(error).__name__}: {error}"
+
+    def _can_retry_on_cpu(self):
+        """True when 'auto' picked a GPU. A device asked for by name is not replaced by another."""
+        return self.device not in (None, "cpu") and device_choice(self._requested_device) == "auto"
+
+    def _move_to_cpu(self):
+        """Drop the GPU copy, free its memory and use the CPU for this and later runs."""
+        self._scorer, self.loaded, self.device, self._requested_device = None, False, None, "cpu"
+        gc.collect()
+        try:
+            import torch
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:  # a GPU that has failed may refuse this too; the CPU does not need it
+            pass
+
+    def deviations(self, records):
+        """Total deviations in 2026 points for one committee's records, or None after falling back.
+
+        Each paper's body text (the four sections, as pooled_finetune.body_text builds it for training) is
+        scored one at a time; the scores are standardised within the committee and multiplied by the slope.
+        If 'auto' picked a GPU and it fails (out of memory, for example), the whole committee is scored again on
+        the CPU, so one ranking never mixes devices; the ridge ranks only if that fails too.
+        """
+        raw, reason = self._attempt(records)
+        if raw is None and self._can_retry_on_cpu():
+            failed_on = self.device
+            self._move_to_cpu()
+            raw, again = self._attempt(records)
+            reason = f"on {failed_on}, {reason}; on cpu, {again}"
+        if raw is None:  # rank with the ridge and say why
+            self.fall_back(f"the encoder could not score this committee ({reason})")
             return None
         spread = raw.std()
         z = (raw - raw.mean()) / spread if spread > 1e-12 else np.zeros(len(raw))
         return (float(self.spec["calibration"]["slope_points_per_z"]) * z).tolist()
 
 
-def choose(folder=None, force_ridge=False, spec_path=DEFAULT_SPEC, scorer=None, tokenizer_folder=None):
+def choose(folder=None, force_ridge=False, spec_path=DEFAULT_SPEC, scorer=None, tokenizer_folder=None, device=None):
     """Decide which model ranks, cheapest checks first. scorer replaces the real model (tests): with it, the
-    library and tokenizer checks are skipped, but the folder, calibration file and hash checks still run."""
+    library and tokenizer checks are skipped, but the folder, calibration file and hash checks still run.
+    An unknown device name raises ValueError here, so a server does not start with a setting that cannot work."""
+    device = device_choice(device)
     if force_ridge or os.environ.get(ENV_RIDGE, "").strip() not in ("", "0"):
         return Ranker(reason="the ridge was asked for (--ridge or PAPERGRADER_RIDGE_ONLY)")
     folder = Path(folder or os.environ.get(ENV_FOLDER) or DEFAULT_FOLDER)
@@ -201,4 +275,4 @@ def choose(folder=None, force_ridge=False, spec_path=DEFAULT_SPEC, scorer=None, 
         return Ranker(reason=f"the weight file in {folder.as_posix()} has SHA-256 {actual[:12]}..., not the tested "
                              f"model's {spec['weights_sha256'][:12]}... (a retrained or changed file is not the "
                              "model that was tested)")
-    return Ranker(spec=spec, folder=folder, tokenizer_folder=tokenizer_folder, scorer=scorer)
+    return Ranker(spec=spec, folder=folder, tokenizer_folder=tokenizer_folder, scorer=scorer, device=device)

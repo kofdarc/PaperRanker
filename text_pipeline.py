@@ -102,21 +102,74 @@ def extract_docx(path):
     return normalize('\n\n'.join(paragraphs)), excluded_parts
 
 
-def extract_pdf(path):
-    from pypdf import PdfReader
-    log = io.StringIO()
-    handler = logging.StreamHandler(log)
-    logger = logging.getLogger('pypdf')
-    previous_propagation = logger.propagate
-    logger.propagate = False
-    logger.addHandler(handler)
+class EncryptedPdfError(RuntimeError):
+    """The PDF needs a password to be opened, so its text cannot be read."""
+
+
+def open_pdf(path):
+    """Open a PDF with PyMuPDF, refusing a file that needs a password or that is damaged."""
+    import pymupdf
+    document = pymupdf.open(path, filetype='pdf')
     try:
-        reader = PdfReader(path)
-        text = normalize('\n\n'.join(page.extract_text() or '' for page in reader.pages))
-        return text, len(reader.pages), len(log.getvalue().splitlines())
+        if not document.is_pdf:
+            raise pymupdf.FileDataError('not a PDF')
+        if document.needs_pass:
+            raise EncryptedPdfError('the PDF needs a password')
+        refuse_repaired(document, path)
+    except Exception:
+        document.close()
+        raise
+    return document
+
+
+def _repaired_pdf_passes_second_opinion(path, page_count):
+    """For a PDF MuPDF marked as repaired, accept it only if it ends with %%EOF and pypdf reads all pages."""
+    try:
+        with open(path, 'rb') as fh:
+            fh.seek(0, 2)
+            size = fh.tell()
+            fh.seek(max(0, size - 2048))
+            tail = fh.read()
+        if b'%%EOF' not in tail:
+            return False
+        from pypdf import PdfReader
+        reader = PdfReader(str(path))
+        if len(reader.pages) == 0 or (page_count and len(reader.pages) != page_count):
+            return False
+        for page in reader.pages:
+            page.extract_text()
+        return True
+    except Exception:
+        return False
+
+
+def refuse_repaired(document, path=None):
+    """MuPDF rebuilds a cut-off PDF without an error and returns the pages that survived, so the paper would
+    be graded on part of its text. It can also start a repair while pages are read: call this after reading too.
+    If MuPDF flagged a repair, ask pypdf + an %%EOF tail check for a second opinion so genuinely truncated files
+    are still rejected while intact PDFs with a minor xref quirk continue to grade."""
+    import pymupdf
+    if document.is_repaired:
+        if path is not None and _repaired_pdf_passes_second_opinion(path, len(document)):
+            return
+        raise pymupdf.FileDataError('the PDF is damaged: MuPDF had to repair it')
+
+
+def extract_pdf(path):
+    import pymupdf
+    pymupdf.TOOLS.reset_mupdf_warnings()
+    previous_errors = pymupdf.TOOLS.mupdf_display_errors()
+    pymupdf.TOOLS.mupdf_display_errors(False)
+    try:
+        with open_pdf(path) as document:
+            pages = [page.get_text() for page in document]
+            refuse_repaired(document, path)
+            warnings = pymupdf.TOOLS.mupdf_warnings(reset=True)
+            return normalize('\n\n'.join(pages)), len(pages), len(warnings.splitlines()) if warnings else 0
+    except pymupdf.mupdf.FzErrorBase as error:  # such as a broken page tree
+        raise pymupdf.FileDataError(f'the PDF is damaged: {error}') from error
     finally:
-        logger.removeHandler(handler)
-        logger.propagate = previous_propagation
+        pymupdf.TOOLS.mupdf_display_errors(previous_errors)
 
 
 class Redactor:

@@ -229,11 +229,17 @@ def main():
                                           "tested model's")
     parser.add_argument("--ridge", action="store_true",
                         help="Rank with the ridge (M1) even if the encoder is available")
+    parser.add_argument("--device", type=str.lower, choices=encoder_rank.VALID_DEVICES,
+                        help="Compute device for the fine-tuned encoder: auto, cpu, cuda, or mps "
+                             f"(default: ${encoder_rank.ENV_DEVICE} or auto)")
     args = parser.parse_args()
     # The emblem model is read from the local cache; never contact the model hub while papers are open.
     os.environ.setdefault("HF_HUB_OFFLINE", "1")
+    try:
+        ranker = encoder_rank.choose(args.encoder, args.ridge, device=args.device)
+    except ValueError as error:  # an unknown device name in the environment
+        parser.error(str(error))
     inputs = load_inputs(args.model, args.format_run, args.evaluation)
-    ranker = encoder_rank.choose(args.encoder, args.ridge)
     with tempfile.TemporaryDirectory(prefix="papergrader-") as root:
         handler = make_handler(Batches(root), inputs, args.port, secrets.token_urlsafe(32),
                                args.emblem_bank, args.cache_dir, args.scale_position, ranker)

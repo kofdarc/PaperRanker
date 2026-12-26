@@ -25,18 +25,19 @@ from xml.etree.ElementTree import ParseError
 from zipfile import BadZipFile
 
 import numpy as np
-from pypdf.errors import PyPdfError
+import pymupdf
 from scipy.stats import norm, rankdata
 
 import encoder_rank
+import format_rules
 import padding_guard
 from baselines import TARGETS
 from final_model import score
-from format_rules import CHECKS, check_matrix, deducted_points, paper_checks
+from format_rules import CHECKS, check_matrix, deducted_points, extract_pdf_pages, paper_checks
 from papergrader import CRITERIA, fit_offsets
 from review_app import MANUAL_CHECKS
-from text_pipeline import SECTIONS, compare_texts, extract_docx, extract_pdf, quality_flags, \
-    split_sections, words
+from text_pipeline import SECTIONS, EncryptedPdfError, compare_texts, extract_docx, extract_pdf, normalize, open_pdf, \
+    quality_flags, refuse_repaired, split_sections, words
 
 CONTENT = ["crit1_intro", "crit2_national", "crit3_international", "crit4_resolutions"]
 LABELS = dict(crit1_intro="Introduction", crit2_national="National actions",
@@ -103,7 +104,10 @@ READ_ERRORS = {
              # A package whose main part is not word/document.xml, as some other programs export it.
              (KeyError, "is not laid out the way Word saves it (probably exported by another program)"),
              ((ParseError, ValueError), "has damaged or missing text")],
-    "pdf": [(PyPdfError, "is damaged or is not a real PDF")],
+    "pdf": [(EncryptedPdfError, "is password-protected, so it cannot be opened"),
+            # MuPDF's own errors (FzErrorBase), such as a broken page tree, are not RuntimeErrors.
+            ((pymupdf.FileDataError, pymupdf.mupdf.FzErrorBase, RuntimeError, ValueError),
+             "is damaged or is not a real PDF")],
 }
 # A file that opens but yields no words (found by scripts/reliability_check.py: a scanned PDF was ranked last
 # as a 0-word paper, with no line saying it was a scan).
@@ -126,6 +130,57 @@ def file_problem(kind, error):
     reason = next((text for types, text in READ_ERRORS[kind] if isinstance(error, types)),
                   "could not be read for an unexpected reason")
     return f"The {KIND[kind]} file {reason} ({type(error).__name__})"
+
+
+def _open_pdf_once(path):
+    """Open a PDF once with PyMuPDF and extract normalized text plus reusable page cache for pdf_checks."""
+    previous_errors = pymupdf.TOOLS.mupdf_display_errors()
+    pymupdf.TOOLS.mupdf_display_errors(False)
+    document = None
+    try:
+        document = open_pdf(path)
+        raw_pages, rawdict0, imginfo0 = extract_pdf_pages(document)
+        refuse_repaired(document, path)
+        text = normalize("\n\n".join(raw_pages))
+        return text, (document, raw_pages, rawdict0, imginfo0)
+    except Exception:
+        if document is not None:
+            document.close()
+        raise
+    finally:
+        pymupdf.TOOLS.mupdf_display_errors(previous_errors)
+
+
+def _read_texts_with_pdf(files):
+    """Like read_texts, but keeps an open PyMuPDF handle and extracted pages to reuse in pdf_checks."""
+    texts, problems, pdf_cache = {}, {}, None
+    if files.get("word") is not None:
+        try:
+            text = extract_docx(files["word"])[0]
+        except Exception as error:
+            problems["word"] = file_problem("word", error)
+        else:
+            if words(text):
+                texts["word"] = text
+            else:
+                problems["word"] = NO_TEXT["word"]
+    if files.get("pdf") is not None:
+        try:
+            text, cache = _open_pdf_once(files["pdf"])
+        except Exception as error:
+            problems["pdf"] = file_problem("pdf", error)
+        else:
+            if words(text):
+                texts["pdf"] = text
+                pdf_cache = cache
+            else:
+                cache[0].close()
+                problems["pdf"] = NO_TEXT["pdf"]
+    if not texts:
+        if pdf_cache is not None:
+            pdf_cache[0].close()
+        raise UnreadablePaper(problems or {"none": "No Word or PDF file was supplied"})
+    return texts, problems, pdf_cache
 
 
 def read_texts(files):
@@ -290,8 +345,9 @@ def assess(papers, model, format_run, mean, sd, error=None, grades=None, emblem_
     records, checks, rows, readable, not_graded = [], [], [], {}, []
     for name, files in sorted(papers.items()):
         stage = "file reading"
+        pdf_cache = None
         try:
-            texts, problems = read_texts(files)
+            texts, problems, pdf_cache = _read_texts_with_pdf(files)
             text, word, flags = read_paper(files, texts, problems)
             stage = "section split"
             sections, method, diagnostics = split_sections(text)
@@ -300,7 +356,11 @@ def assess(papers, model, format_run, mean, sd, error=None, grades=None, emblem_
                 flags.append("missing_rubric_sections")
             stage = "format check"
             # Only readable files are checked: an unreadable PDF can still open as something else.
-            check = paper_checks(word, files.get("pdf") if "pdf" in texts else None, sections)
+            pdf_path = files.get("pdf") if "pdf" in texts else None
+            if pdf_cache is not None and paper_checks is format_rules.paper_checks:
+                check = paper_checks(word, pdf_path, sections, pdf_cache=pdf_cache)
+            else:
+                check = paper_checks(word, pdf_path, sections)
         except UnreadablePaper as exc:  # not "error": that name is the model's typical error
             not_graded.append(ungraded_row(name, files, "No file could be read: " + "; ".join(
                 exc.problems.values()) + ". Ask the delegate to resubmit the paper."))
@@ -310,6 +370,9 @@ def assess(papers, model, format_run, mean, sd, error=None, grades=None, emblem_
                                            f"({type(exc).__name__}). Check the files by hand and report the "
                                            "paper to the tool's maintainer."))
             continue
+        finally:
+            if pdf_cache is not None:
+                pdf_cache[0].close()
         # The split method and body text let the pooled model treat a failed split as in training.
         records.append(dict(paper_id=name, committee="batch", sections=sections, section_method=method,
                             body=diagnostics.get("model_text", "")))
@@ -489,8 +552,14 @@ def main():
                                           "tested model's")
     parser.add_argument("--ridge", action="store_true",
                         help="Rank with the ridge (M1) even if the encoder is available")
+    parser.add_argument("--device", type=str.lower, choices=encoder_rank.VALID_DEVICES,
+                        help="Compute device for the fine-tuned encoder: auto, cpu, cuda, or mps "
+                             f"(default: ${encoder_rank.ENV_DEVICE} or auto)")
     args = parser.parse_args()
-    ranker = encoder_rank.choose(args.encoder, args.ridge)
+    try:
+        ranker = encoder_rank.choose(args.encoder, args.ridge, device=args.device)
+    except ValueError as error:  # an unknown device name in the environment
+        parser.error(str(error))
     model, format_run, error = load_inputs(args.model, args.format_run, args.evaluation)
     mean = model["label_mean"]["total"] if args.mean is None else args.mean
     sd = model["label_sd"]["total"] if args.sd is None else args.sd

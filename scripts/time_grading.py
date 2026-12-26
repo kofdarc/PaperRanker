@@ -164,12 +164,12 @@ def time_committees(args):
     if args.encoder:
         import encoder_rank
         clock = time.perf_counter()
-        ranker = encoder_rank.choose(None if args.encoder == "default" else args.encoder)
+        ranker = encoder_rank.choose(None if args.encoder == "default" else args.encoder, device="cpu")
         encoder["choose_seconds_with_hash_check"] = round(time.perf_counter() - clock, 3)
         if not ranker.uses_encoder:
             raise SystemExit(f"The encoder is not available: {ranker.reason}")
         clock = time.perf_counter()
-        real = ranker._load()  # what Ranker.deviations does on its first call, timed on its own here
+        real = ranker._load("cpu")  # what Ranker.deviations does on its first call, timed on its own here
         encoder["load_seconds"] = round(time.perf_counter() - clock, 3)
 
         def timed(texts):  # the same per-paper scoring, with each paper's tokenize + forward pass timed
@@ -181,7 +181,7 @@ def time_committees(args):
             return values
         ranker._scorer, ranker.loaded = timed, True
         import torch
-        encoder.update(torch=torch.__version__, torch_threads=torch.get_num_threads(), device="cpu",
+        encoder.update(torch=torch.__version__, torch_threads=torch.get_num_threads(), device=ranker.device,
                        precision="float32", weights_sha256=ranker.spec["weights_sha256"])
     bank_path = Path("artifacts/format/emblem_bank.npz")
     emblem = bank_path.is_file()

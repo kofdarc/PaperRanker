@@ -20,6 +20,35 @@ from baselines import bootstrap_interval, center_by_group, metrics_by_committee,
 NS = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main",
       "a": "http://schemas.openxmlformats.org/drawingml/2006/main"}
 W = "{%s}" % NS["w"]
+W_BODY = W + "body"
+W_P = W + "p"
+W_R = W + "r"
+W_T = W + "t"
+W_PPR = W + "pPr"
+W_RPR = W + "rPr"
+W_PSTYLE = W + "pStyle"
+W_RSTYLE = W + "rStyle"
+W_BASEDON = W + "basedOn"
+W_JC = W + "jc"
+W_SPACING = W + "spacing"
+W_RFONTS = W + "rFonts"
+W_SZ = W + "sz"
+W_STYLE = W + "style"
+W_STYLE_ID = W + "styleId"
+W_TYPE = W + "type"
+W_DEFAULT = W + "default"
+W_VAL = W + "val"
+W_ENDNOTE_REF = W + "endnoteReference"
+W_FOOTNOTE_REF = W + "footnoteReference"
+W_VERT_ALIGN = W + "vertAlign"
+W_LINE_RULE = W + "lineRule"
+W_LINE = W + "line"
+FONT_ATTRS = (("ascii", W + "ascii"), ("hAnsi", W + "hAnsi"),
+              ("asciiTheme", W + "asciiTheme"), ("hAnsiTheme", W + "hAnsiTheme"))
+DEHYPHEN = re.compile(r"-\s*\n\s*")
+# What MuPDF expands when TEXT_PRESERVE_LIGATURES is off. Not NFKC, which would also turn the superscript
+# letters of endnote markers into plain letters and join them to the word before.
+LIGATURES = {0xFB00: "ff", 0xFB01: "fi", 0xFB02: "fl", 0xFB03: "ffi", 0xFB04: "ffl", 0xFB05: "st", 0xFB06: "st"}
 
 # Guide section III: Times New Roman 12, single spacing, a skipped line between paragraphs,
 # 1-inch margins, justified. Tolerances absorb 2.5 cm margins and rounding in Word.
@@ -146,25 +175,43 @@ def measure(value, auto_line=False):
 
 
 def text_of(element):
-    return "".join(node.text or "" for node in element.iter(W + "t"))
+    return "".join(node.text or "" for node in element.iter(W_T))
+
+
+def _child_val(element, tag, attr_key=W_VAL):
+    if element is None:
+        return None
+    found = element.find(tag)
+    return None if found is None else found.get(attr_key)
 
 
 def val(element, path, attr="val"):
     if element is None:
         return None
-    found = element.find(path, NS)
+    if path.startswith("w:") and "/" not in path and "[" not in path:
+        found = element.find(W + path[2:])
+    else:
+        found = element.find(path, NS)
     return None if found is None else found.get(W + attr)
 
 
 class WordStyles:
     """Resolve effective run and paragraph properties: direct, character style, paragraph style, defaults."""
 
-    def __init__(self, archive):
-        names = archive.namelist()
+    def __init__(self, archive, names=None):
+        names = set(archive.namelist()) if names is None else names
         styles = ET.fromstring(archive.read("word/styles.xml")) if "word/styles.xml" in names else ET.Element("x")
-        self.styles = {s.get(W + "styleId"): s for s in styles.findall("w:style", NS)}
-        self.default_paragraph = next((s.get(W + "styleId") for s in styles.findall("w:style", NS)
-                                       if s.get(W + "type") == "paragraph" and s.get(W + "default") == "1"), None)
+        self.styles = {}
+        self.default_paragraph = None
+        self._style_ppr = {}
+        self._style_rpr = {}
+        for style in styles.findall(W_STYLE):
+            sid = style.get(W_STYLE_ID)
+            self.styles[sid] = style
+            self._style_ppr[sid] = style.find(W_PPR)
+            self._style_rpr[sid] = style.find(W_RPR)
+            if self.default_paragraph is None and style.get(W_TYPE) == "paragraph" and style.get(W_DEFAULT) == "1":
+                self.default_paragraph = sid
         self.rpr_default = styles.find("w:docDefaults/w:rPrDefault/w:rPr", NS)
         self.ppr_default = styles.find("w:docDefaults/w:pPrDefault/w:pPr", NS)
         self.theme = {}
@@ -181,33 +228,137 @@ class WordStyles:
                 arabic = theme.find(f".//a:{kind}Font/a:font[@script='Arab']", NS)
                 if kind + "Bidi" not in self.theme and arabic is not None:
                     self.theme[kind + "Bidi"] = arabic.get("typeface")
+        self._chains = {}
+        self._ppr_chains = {}
+        self._rpr_chains = {}
+        self._para_font_cache = {}
+        self._para_size_cache = {}
+        self._char_font_cache = {}
+        self._char_size_cache = {}
+
+    def _build_style_cache(self, style_id):
+        if style_id in self._chains:
+            return
+        chain, pprs, rprs, seen = [], [], [], set()
+        current = style_id
+        while current and current in self.styles and current not in seen:
+            seen.add(current)
+            node = self.styles[current]
+            chain.append(node)
+            ppr = self._style_ppr[current]
+            if ppr is not None:
+                pprs.append(ppr)
+            rpr = self._style_rpr[current]
+            if rpr is not None:
+                rprs.append(rpr)
+            current = _child_val(node, W_BASEDON)
+        self._chains[style_id] = chain
+        if self.ppr_default is not None:
+            pprs.append(self.ppr_default)
+        self._ppr_chains[style_id] = tuple(pprs)
+        self._rpr_chains[style_id] = tuple(rprs)
+
+    def _run_chain(self, style_id, defaults):
+        """The rPr elements a style inherits, then the document defaults if asked for."""
+        self._build_style_cache(style_id)
+        return self._rpr_chains[style_id] + ((self.rpr_default,) if defaults and self.rpr_default is not None else ())
+
+    def _resolve_theme_font(self, value):
+        kind = "major" if value.startswith("major") else "minor"
+        slot = next((s for s in ("Bidi", "EastAsia") if value.endswith(s)), "")
+        return self.theme.get(kind + slot) or self.theme.get(kind)
+
+    def _font_in_rpr(self, rpr):
+        if rpr is None:
+            return False, None
+        rfonts = rpr.find(W_RFONTS)
+        if rfonts is None:
+            return False, None
+        for attr, key in FONT_ATTRS:
+            value = rfonts.get(key)
+            if value is not None:
+                # A declared but empty font is Word's built-in fallback, as when nothing is declared.
+                return True, self._resolve_theme_font(value) if attr.endswith("Theme") else (
+                    value or "Times New Roman")
+        return False, None
+
+    def _font_in_levels(self, rprs):
+        for rpr in rprs:
+            found, value = self._font_in_rpr(rpr)
+            if found:
+                return True, value
+        return False, None
+
+    def _size_in_rpr(self, rpr):
+        if rpr is None:
+            return False, None
+        sz = rpr.find(W_SZ)
+        if sz is None:
+            return False, None
+        value = sz.get(W_VAL)
+        if value is not None:
+            # Read only when a run uses it: a style that no body text uses may hold anything ("12pt", "").
+            return True, int(value) / 2 if value else 10.0
+        return False, None
+
+    def _size_in_levels(self, rprs):
+        for rpr in rprs:
+            found, value = self._size_in_rpr(rpr)
+            if found:
+                return True, value
+        return False, None
 
     def chain(self, style_id):
-        output, seen = [], set()
-        while style_id and style_id in self.styles and style_id not in seen:
-            seen.add(style_id)
-            output.append(self.styles[style_id])
-            style_id = val(self.styles[style_id], "w:basedOn")
-        return output
+        if style_id not in self._chains:
+            self._build_style_cache(style_id)
+        return self._chains[style_id]
 
     def paragraph_levels(self, paragraph):
-        ppr = paragraph.find("w:pPr", NS)
-        style = val(ppr, "w:pStyle") or self.default_paragraph
+        ppr = paragraph.find(W_PPR)
+        style = _child_val(ppr, W_PSTYLE) or self.default_paragraph
         return ppr, self.chain(style)
 
+    def paragraph_property_from(self, ppr, style_id, tag, attr_key):
+        value = _child_val(ppr, tag, attr_key)
+        if value is not None:
+            return value
+        pprs = self._ppr_chains.get(style_id)
+        if pprs is None:
+            self._build_style_cache(style_id)
+            pprs = self._ppr_chains[style_id]
+        for element in pprs:
+            value = _child_val(element, tag, attr_key)
+            if value is not None:
+                return value
+        return None
+
     def paragraph_property(self, paragraph, path, attr):
-        ppr, styles = self.paragraph_levels(paragraph)
-        for element in [ppr] + [s.find("w:pPr", NS) for s in styles] + [self.ppr_default]:
+        ppr = paragraph.find(W_PPR)
+        style_id = _child_val(ppr, W_PSTYLE) or self.default_paragraph
+        if path.startswith("w:") and "/" not in path and "[" not in path:
+            return self.paragraph_property_from(ppr, style_id, W + path[2:], W + attr)
+        pprs = self._ppr_chains.get(style_id)
+        if pprs is None:
+            self._build_style_cache(style_id)
+            pprs = self._ppr_chains[style_id]
+        for element in (ppr,) + pprs:
             value = val(element, path, attr)
             if value is not None:
                 return value
         return None
 
     def run_property(self, paragraph, run, path, attrs):
-        _, styles = self.paragraph_levels(paragraph)
-        rpr = run.find("w:rPr", NS)
-        levels = [rpr] + [s.find("w:rPr", NS) for s in self.chain(val(rpr, "w:rStyle"))]
-        levels += [s.find("w:rPr", NS) for s in styles] + [self.rpr_default]
+        ppr = paragraph.find(W_PPR)
+        pstyle = _child_val(ppr, W_PSTYLE) or self.default_paragraph
+        rpr = run.find(W_RPR)
+        rstyle = _child_val(rpr, W_RSTYLE)
+        if rstyle not in self._rpr_chains:
+            self._build_style_cache(rstyle)
+        if pstyle not in self._rpr_chains:
+            self._build_style_cache(pstyle)
+        levels = ((rpr,) if rpr is not None else ()) + self._rpr_chains[rstyle] + self._rpr_chains[pstyle]
+        if self.rpr_default is not None:
+            levels = levels + (self.rpr_default,)
         for element in levels:
             for attr in attrs:
                 value = val(element, path, attr)
@@ -215,130 +366,177 @@ class WordStyles:
                     return attr, value
         return None, None
 
+    def font_from(self, rpr, pstyle):
+        if rpr is not None:
+            found, value = self._font_in_rpr(rpr)
+            if found:
+                return value
+            rstyle = _child_val(rpr, W_RSTYLE)
+            if rstyle is not None:
+                if rstyle not in self._char_font_cache:
+                    self._char_font_cache[rstyle] = self._font_in_levels(self._run_chain(rstyle, False))
+                found, value = self._char_font_cache[rstyle]
+                if found:
+                    return value
+        if pstyle not in self._para_font_cache:
+            found, value = self._font_in_levels(self._run_chain(pstyle, True))
+            self._para_font_cache[pstyle] = value if found else "Times New Roman"
+        return self._para_font_cache[pstyle]
+
+    def size_from(self, rpr, pstyle):
+        if rpr is not None:
+            found, value = self._size_in_rpr(rpr)
+            if found:
+                return value
+            rstyle = _child_val(rpr, W_RSTYLE)
+            if rstyle is not None:
+                if rstyle not in self._char_size_cache:
+                    self._char_size_cache[rstyle] = self._size_in_levels(self._run_chain(rstyle, False))
+                found, value = self._char_size_cache[rstyle]
+                if found:
+                    return value
+        if pstyle not in self._para_size_cache:
+            found, value = self._size_in_levels(self._run_chain(pstyle, True))
+            self._para_size_cache[pstyle] = value if found else 10.0
+        return self._para_size_cache[pstyle]
+
     def font(self, paragraph, run):
-        attr, value = self.run_property(paragraph, run, "w:rFonts", ["ascii", "hAnsi", "asciiTheme", "hAnsiTheme"])
-        if attr and attr.endswith("Theme"):
-            kind = "major" if value.startswith("major") else "minor"
-            slot = next((s for s in ["Bidi", "EastAsia"] if value.endswith(s)), "")
-            return self.theme.get(kind + slot) or self.theme.get(kind)
-        return value or "Times New Roman"  # Word's built-in fallback when nothing is declared
+        ppr = paragraph.find(W_PPR)
+        pstyle = _child_val(ppr, W_PSTYLE) or self.default_paragraph
+        return self.font_from(run.find(W_RPR), pstyle)
 
     def size(self, paragraph, run):
-        _, value = self.run_property(paragraph, run, "w:sz", ["val"])
-        return int(value) / 2 if value else 10.0
+        ppr = paragraph.find(W_PPR)
+        pstyle = _child_val(ppr, W_PSTYLE) or self.default_paragraph
+        return self.size_from(run.find(W_RPR), pstyle)
 
 
 def word_checks(path):
     result = {}
     try:
         archive = ZipFile(path)
-        document = ET.fromstring(archive.read("word/document.xml"))
-    except (BadZipFile, KeyError, ET.ParseError):
+    except BadZipFile:
         return result
-    styles = WordStyles(archive)
-    body = document.find("w:body", NS)
-    paragraphs = [p for p in body if p.tag == W + "p"]  # tables are excluded from body text checks
-    texts = [text_of(p).strip() for p in paragraphs]
-    label = next((i for i, t in enumerate(texts) if REFERENCE_LABEL.match(t)), None)
-    end = label if label is not None else len(paragraphs)
-    body_index = [i for i in range(end) if len(words(texts[i])) >= BODY_MIN_WORDS]
-    if not body_index:
-        return result
+    with archive:
+        try:
+            document = ET.fromstring(archive.read("word/document.xml"))
+        except (BadZipFile, KeyError, ET.ParseError):
+            return result
+        archive_names = set(archive.namelist())
+        styles = WordStyles(archive, archive_names)
+        body = document.find(W_BODY)
+        paragraphs = [p for p in body if p.tag == W_P]  # tables are excluded from body text checks
+        texts = [text_of(p).strip() for p in paragraphs]
+        label = next((i for i, t in enumerate(texts) if REFERENCE_LABEL.match(t)), None)
+        end = label if label is not None else len(paragraphs)
+        body_index = [i for i in range(end) if len(words(texts[i])) >= BODY_MIN_WORDS]
+        if not body_index:
+            return result
 
-    chars, fonts, sizes, justified = 0, Counter(), Counter(), 0
-    for i in body_index:
-        paragraph = paragraphs[i]
-        alignment = styles.paragraph_property(paragraph, "w:jc", "val") or "left"
-        for run in paragraph.iter(W + "r"):
-            n = len(text_of(run).strip())
-            if not n:
-                continue
-            chars += n
-            fonts[(styles.font(paragraph, run) or "").strip()] += n
-            sizes[styles.size(paragraph, run)] += n
-            justified += n * (alignment in ("both", "distribute"))
-    if chars:
-        result["times_new_roman_share"] = sum(n for f, n in fonts.items() if "times new roman" in f.lower()) / chars
-        result["size_12_share"] = sum(n for s, n in sizes.items() if abs(s - 12) < 0.26) / chars
-        result["justified_share"] = justified / chars
-        result["times_new_roman"] = result["times_new_roman_share"] >= SHARE
-        result["size_12"] = result["size_12_share"] >= SHARE
-        result["justified"] = result["justified_share"] >= SHARE
+        # Resolve each body paragraph's direct pPr and style ID once outside the per-run and spacing loops.
+        para_meta = {}
+        chars, fonts, sizes, justified = 0, Counter(), Counter(), 0
+        for i in body_index:
+            paragraph = paragraphs[i]
+            ppr = paragraph.find(W_PPR)
+            pstyle = _child_val(ppr, W_PSTYLE) or styles.default_paragraph
+            para_meta[i] = (ppr, pstyle)
+            alignment = styles.paragraph_property_from(ppr, pstyle, W_JC, W_VAL) or "left"
+            is_justified = alignment in ("both", "distribute")
+            for run in paragraph.iter(W_R):
+                n = len(text_of(run).strip())
+                if not n:
+                    continue
+                rpr = run.find(W_RPR)
+                chars += n
+                fonts[(styles.font_from(rpr, pstyle) or "").strip()] += n
+                sizes[styles.size_from(rpr, pstyle)] += n
+                if is_justified:
+                    justified += n
+        if chars:
+            result["times_new_roman_share"] = sum(n for f, n in fonts.items() if "times new roman" in f.lower()) / chars
+            result["size_12_share"] = sum(n for s, n in sizes.items() if abs(s - 12) < 0.26) / chars
+            result["justified_share"] = justified / chars
+            result["times_new_roman"] = result["times_new_roman_share"] >= SHARE
+            result["size_12"] = result["size_12_share"] >= SHARE
+            result["justified"] = result["justified_share"] >= SHARE
 
-    single = []
-    for i in body_index:
-        rule = styles.paragraph_property(paragraphs[i], "w:spacing", "lineRule") or "auto"
-        line = styles.paragraph_property(paragraphs[i], "w:spacing", "line")
-        line = measure(line, auto_line=rule == "auto") if line else 240
-        if line is not None:  # an unreadable value leaves that paragraph out of the check
-            single.append(line <= (SINGLE_LINE_MAX if rule == "auto" else EXACT_LINE_MAX))
-    if single:
-        result["single_spacing_share"] = float(np.mean(single))
-        result["single_spacing"] = result["single_spacing_share"] >= .75
+        single = []
+        for i in body_index:
+            ppr, pstyle = para_meta[i]
+            rule = styles.paragraph_property_from(ppr, pstyle, W_SPACING, W_LINE_RULE) or "auto"
+            line = styles.paragraph_property_from(ppr, pstyle, W_SPACING, W_LINE)
+            line = measure(line, auto_line=rule == "auto") if line else 240
+            if line is not None:  # an unreadable value leaves that paragraph out of the check
+                single.append(line <= (SINGLE_LINE_MAX if rule == "auto" else EXACT_LINE_MAX))
+        if single:
+            result["single_spacing_share"] = float(np.mean(single))
+            result["single_spacing"] = result["single_spacing_share"] >= .75
 
-    def spacing(paragraph, side):
-        # Automatic spacing renders as 14 pt, a full skipped line at 12 pt.
-        if styles.paragraph_property(paragraph, "w:spacing", side + "Autospacing") in ("1", "true", "on"):
-            return 280
-        return measure(styles.paragraph_property(paragraph, "w:spacing", side) or "0")
+        def spacing(index, side):
+            ppr, pstyle = para_meta[index]
+            # Automatic spacing renders as 14 pt, a full skipped line at 12 pt.
+            if styles.paragraph_property_from(ppr, pstyle, W_SPACING, W + side + "Autospacing") in ("1", "true", "on"):
+                return 280
+            return measure(styles.paragraph_property_from(ppr, pstyle, W_SPACING, W + side) or "0")
 
-    gaps = []
-    for left, right in zip(body_index, body_index[1:]):
-        after, before = spacing(paragraphs[left], "after"), spacing(paragraphs[right], "before")
-        empty = any(not texts[k] for k in range(left + 1, right))
-        if empty or (after is not None and before is not None):
-            gaps.append(empty or max(after, before) >= BLANK_LINE_TWIPS)
-    if gaps:
-        result["blank_line_share"] = float(np.mean(gaps))
-        result["blank_line_between_paragraphs"] = result["blank_line_share"] >= .75
+        gaps = []
+        for left, right in zip(body_index, body_index[1:]):
+            after, before = spacing(left, "after"), spacing(right, "before")
+            empty = any(not texts[k] for k in range(left + 1, right))
+            if empty or (after is not None and before is not None):
+                gaps.append(empty or max(after, before) >= BLANK_LINE_TWIPS)
+        if gaps:
+            result["blank_line_share"] = float(np.mean(gaps))
+            result["blank_line_between_paragraphs"] = result["blank_line_share"] >= .75
 
-    margins = body.find("w:sectPr/w:pgMar", NS)
-    if margins is not None:
-        values = [measure(margins.get(W + side, "0")) for side in ["top", "bottom", "left", "right"]]
-        if None not in values:
-            values = [int(v) for v in values]
-            result["margin_min_twips"], result["margin_max_twips"] = min(values), max(values)
-            result["one_inch_margins"] = all(MARGIN_TWIPS[0] <= v <= MARGIN_TWIPS[1] for v in values)
+        margins = body.find("w:sectPr/w:pgMar", NS)
+        if margins is not None:
+            values = [measure(margins.get(W + side, "0")) for side in ["top", "bottom", "left", "right"]]
+            if None not in values:
+                values = [int(v) for v in values]
+                result["margin_min_twips"], result["margin_max_twips"] = min(values), max(values)
+                result["one_inch_margins"] = all(MARGIN_TWIPS[0] <= v <= MARGIN_TWIPS[1] for v in values)
 
-    header_text = "\n".join(texts[:body_index[0]])
-    for name in archive.namelist():
-        if re.match(r"word/header\d*\.xml$", name):
-            header_text += "\n" + "\n".join(text_of(p) for p in ET.fromstring(archive.read(name)).iter(W + "p"))
-    found = {key: bool(re.search(pattern, header_text, re.I)) for key, pattern in HEADER_LABELS.items()}
-    result["header_fields_found"] = sum(found.values())
-    result["header_fields"] = all(found.values())
-    result["header_exact_labels"] = all(label_text in header_text for label_text in EXACT_LABELS)
+        header_text = "\n".join(texts[:body_index[0]])
+        for name in archive.namelist():
+            if re.match(r"word/header\d*\.xml$", name):
+                header_text += "\n" + "\n".join(text_of(p) for p in ET.fromstring(archive.read(name)).iter(W_P))
+        found = {key: bool(re.search(pattern, header_text, re.I)) for key, pattern in HEADER_LABELS.items()}
+        result["header_fields_found"] = sum(found.values())
+        result["header_fields"] = all(found.values())
+        result["header_exact_labels"] = all(label_text in header_text for label_text in EXACT_LABELS)
 
-    body_texts = [t for t in texts[:end] if t]  # a title can precede the first body paragraph
-    result["section_titles"] = sum(bool(SECTION_TITLE.match(t) or SECTION_TITLE_PREFIX.match(t)) for t in body_texts)
-    result["untitled_sections"] = result["section_titles"] == 0
+        body_texts = [t for t in texts[:end] if t]  # a title can precede the first body paragraph
+        result["section_titles"] = sum(bool(SECTION_TITLE.match(t) or SECTION_TITLE_PREFIX.match(t)) for t in body_texts)
+        result["untitled_sections"] = result["section_titles"] == 0
 
-    markers = 0
-    for i in range(body_index[0], end):
-        for run in paragraphs[i].iter(W + "r"):
-            if run.find("w:endnoteReference", NS) is not None or run.find("w:footnoteReference", NS) is not None:
-                markers += 1
-            elif val(run.find("w:rPr", NS), "w:vertAlign") == "superscript" and MARKER.match(text_of(run)):
-                markers += 1
-    result["endnote_markers"] = markers
-    result["endnotes"] = markers >= MIN_ENDNOTES
+        markers = 0
+        for i in range(body_index[0], end):
+            for run in paragraphs[i].iter(W_R):
+                if run.find(W_ENDNOTE_REF) is not None or run.find(W_FOOTNOTE_REF) is not None:
+                    markers += 1
+                elif _child_val(run.find(W_RPR), W_VERT_ALIGN) == "superscript" and MARKER.match(text_of(run)):
+                    markers += 1
+        result["endnote_markers"] = markers
+        result["endnotes"] = markers >= MIN_ENDNOTES
 
-    entries = 0
-    if label is not None:
-        result["references_label_exact"] = texts[label] == "References:"
-        entries = sum(len(words(t)) >= 3 for t in texts[label + 1:])
-    notes = 0
-    for part in ["word/endnotes.xml", "word/footnotes.xml"]:
-        if part in archive.namelist():
-            root = ET.fromstring(archive.read(part))
-            notes += sum(len(words(text_of(n))) >= 3 for n in root if int(n.get(W + "id", "0")) > 0)
-    result["reference_entries"] = max(entries, notes)
-    result["references_label"] = label is not None or notes >= MIN_SOURCES
-    result["min_sources"] = result["reference_entries"] >= MIN_SOURCES
+        entries = 0
+        if label is not None:
+            result["references_label_exact"] = texts[label] == "References:"
+            entries = sum(len(words(t)) >= 3 for t in texts[label + 1:])
+        notes = 0
+        for part in ["word/endnotes.xml", "word/footnotes.xml"]:
+            if part in archive_names:
+                root = ET.fromstring(archive.read(part))
+                notes += sum(len(words(text_of(n))) >= 3 for n in root if int(n.get(W + "id", "0")) > 0)
+        result["reference_entries"] = max(entries, notes)
+        result["references_label"] = label is not None or notes >= MIN_SOURCES
+        result["min_sources"] = result["reference_entries"] >= MIN_SOURCES
 
-    pronouns = sum(len(FIRST_PERSON.findall(texts[i])) for i in body_index)
-    result["first_person_pronouns"] = pronouns
-    result["third_person"] = pronouns == 0
+        pronouns = sum(len(FIRST_PERSON.findall(texts[i])) for i in body_index)
+        result["first_person_pronouns"] = pronouns
+        result["third_person"] = pronouns == 0
     return result
 
 
@@ -346,7 +544,47 @@ def normalized(text):
     return re.sub(r"[^a-z0-9]+", " ", (text or "").lower()).strip()
 
 
-def emblem_box(page, min_height=20, min_width=15, min_density=.1):
+def _joined(text):
+    """Page text with ligatures expanded and words split over two lines joined, as MuPDF's TEXT_DEHYPHENATE does."""
+    return DEHYPHEN.sub("", (text or "").translate(LIGATURES))
+
+
+def _header_labels(page, rawdict, clip):
+    """Which header fields the text in clip names, from the page's rawdict.
+
+    MuPDF's own clipping tests each glyph's ink, but rawdict holds taller character boxes. So the page is read
+    again with the clip only when the line crossing the clip's edge decides a field.
+    """
+    def found(text):
+        return {key for key, pattern in HEADER_LABELS.items() if re.search(pattern, text, re.I)}
+    labels = found(_text_in_clip(rawdict, clip))
+    if labels != found(_text_in_clip(rawdict, clip, whole=True)):
+        labels = found(page.get_text(clip=clip))
+    return labels
+
+
+def _text_in_clip(rawdict, clip, whole=False):
+    """Text of the characters whose box touches clip or, with whole, lies entirely above its lower edge."""
+    lines_out = []
+    for block in rawdict["blocks"]:
+        if "lines" not in block:
+            continue
+        bx0, by0, bx1, by1 = block["bbox"]
+        if bx1 <= clip.x0 or bx0 >= clip.x1 or by1 <= clip.y0 or by0 >= clip.y1:
+            continue
+        for line in block["lines"]:
+            parts = []
+            for span in line["spans"]:
+                for char in span["chars"]:
+                    cx0, cy0, cx1, cy1 = char["bbox"]
+                    if cx1 > clip.x0 and cx0 < clip.x1 and cy1 > clip.y0 and (cy1 if whole else cy0) < clip.y1:
+                        parts.append(char["c"])
+            if parts:
+                lines_out.append("".join(parts))
+    return "\n".join(lines_out)
+
+
+def emblem_box(page, min_height=20, min_width=15, min_density=.1, rawdict=None):
     """Largest block of non-text ink in the top-right of the page, however it is stored.
 
     Emblems can be raster images, many small tiles or vector drawings. The corner is rendered at
@@ -359,12 +597,27 @@ def emblem_box(page, min_height=20, min_width=15, min_density=.1):
     pix = page.get_pixmap(clip=clip, dpi=72, alpha=False)
     pixels = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n).copy()
     # Blank visible characters only: line boxes can run under an emblem through trailing spaces.
-    for block in page.get_text("rawdict", clip=clip)["blocks"]:
-        for line in block.get("lines", []):
+    data = page.get_text("rawdict", clip=clip) if rawdict is None else rawdict
+    for block in data["blocks"]:
+        if "lines" not in block:
+            continue
+        if rawdict is not None:
+            bx0, by0, bx1, by1 = block["bbox"]
+            if bx1 <= clip.x0 or bx0 >= clip.x1 or by1 <= clip.y0 or by0 >= clip.y1:
+                continue
+        for line in block["lines"]:
+            if rawdict is not None:
+                lx0, ly0, lx1, ly1 = line["bbox"]
+                if lx1 <= clip.x0 or lx0 >= clip.x1 or ly1 <= clip.y0 or ly0 >= clip.y1:
+                    continue
             for span in line["spans"]:
                 for char in span["chars"]:
                     if char["c"].isspace():
                         continue
+                    if rawdict is not None:
+                        cx0, cy0, cx1, cy1 = char["bbox"]
+                        if cx1 <= clip.x0 or cx0 >= clip.x1 or cy1 <= clip.y0 or cy0 >= clip.y1:
+                            continue
                     x0, y0, x1, y1 = (pymupdf.Rect(char["bbox"]) & clip) - (clip.x0, clip.y0, clip.x0, clip.y0)
                     pixels[max(int(y0) - 1, 0):int(y1) + 2, max(int(x0) - 1, 0):int(x1) + 2] = 255
     ink = pixels.min(axis=2) < 200
@@ -382,66 +635,94 @@ def emblem_box(page, min_height=20, min_width=15, min_density=.1):
     return pymupdf.Rect(clip.x0 + cols.start, clip.y0 + rows.start, clip.x0 + cols.stop, clip.y0 + rows.stop)
 
 
-def pdf_checks(path, sections):
+def extract_pdf_pages(document):
+    """Extract raw per-page text, page 0's rawdict, and page 0's image info in one TextPage pass per page."""
+    import pymupdf
+    raw_pages = []
+    rawdict0 = None
+    imginfo0 = ()
+    for idx, page in enumerate(document):
+        if idx == 0:
+            tp = page.get_textpage(flags=pymupdf.TEXTFLAGS_RAWDICT)
+            raw_pages.append(tp.extractText())
+            rawdict0 = tp.extractRAWDICT()
+            imginfo0 = tp.extractIMGINFO()
+        else:
+            raw_pages.append(page.get_text())
+    return raw_pages, rawdict0, imginfo0
+
+
+def pdf_checks(path, sections, *, pdf_cache=None):
     import pymupdf
     result = {}
+    owned = pdf_cache is None
+    if owned:
+        try:
+            document = pymupdf.open(path)
+        except Exception:
+            return result
+    else:
+        document, raw_pages, rawdict0, imginfo0 = pdf_cache
     try:
-        document = pymupdf.open(path)
-    except Exception:
-        return result
-    flags = pymupdf.TEXT_DEHYPHENATE | pymupdf.TEXT_MEDIABOX_CLIP  # expand ligatures for matching
-    pages = [normalized(page.get_text(flags=flags)) for page in document]
-    result["pdf_pages"] = len(pages)
-    tail = normalized(sections.get("resolutions", "")).split()
-    end_page = None
-    # Find the latest six-word window of the resolutions that the PDF text contains.
-    for stop in range(len(tail), max(len(tail) - 40, 5), -1):
-        window = " ".join(tail[stop - 6:stop])
-        hits = [i for i, page in enumerate(pages) if window in page]
-        if hits:
-            end_page = hits[-1] + 1
-            break
-    if end_page:
-        result["body_end_page"] = end_page
-        result["body_on_first_page"] = end_page == 1
-    label_page = next((i + 1 for i, page in enumerate(document)
-                       if any(REFERENCE_LABEL.match(line) for line in page.get_text(flags=flags).splitlines())), None)
-    if label_page is None:
-        # Without a standalone label, locate the first reference entry instead.
-        head = normalized(sections.get("references", "")).split()
-        for start in range(0, max(len(head) - 6, 0), 3):
-            window = " ".join(head[start:start + 6])
+        if owned:
+            raw_pages, rawdict0, imginfo0 = extract_pdf_pages(document)
+        pages = [normalized(_joined(t)) for t in raw_pages]
+        result["pdf_pages"] = len(pages)
+        tail = normalized(sections.get("resolutions", "")).split()
+        end_page = None
+        # Find the latest six-word window of the resolutions that the PDF text contains.
+        for stop in range(len(tail), max(len(tail) - 40, 5), -1):
+            window = " ".join(tail[stop - 6:stop])
             hits = [i for i, page in enumerate(pages) if window in page]
             if hits:
-                label_page = hits[0] + 1
+                end_page = hits[-1] + 1
                 break
-    if label_page and end_page:
-        result["references_start_page"] = label_page
-        result["references_after_body"] = label_page > end_page
-    first = document[0]
-    width, height = first.rect.width, first.rect.height
-    top = first.get_text(clip=pymupdf.Rect(0, 0, width, .35 * height))
-    result["pdf_header_fields_found"] = sum(bool(re.search(p, top, re.I)) for p in HEADER_LABELS.values())
-    images = [pymupdf.Rect(info["bbox"]) & first.rect for info in first.get_image_info()]
-    if any(b.width * b.height > .4 * width * height for b in images):
-        result["page_is_image"] = True  # a flattened page hides any emblem; leave the check unknown
-    else:
-        box = emblem_box(first)
-        result["image_top_right"] = box is not None
-        if box is not None:
-            result["top_right_image_box"] = [round(v, 1) for v in box]
-            result["top_right_image_aspect"] = box.width / max(box.height, 1e-6)
-    spans = Counter()
-    for block in first.get_text("dict")["blocks"]:
-        for line in block.get("lines", []):
-            for span in line["spans"]:
-                if span["text"].strip():
-                    spans[span["font"]] += len(span["text"])
-    total = sum(spans.values())
-    named = sum(n for f, n in spans.items() if not f.startswith("CIDFont"))
-    if total and named / total > .5:
-        result["pdf_times_share"] = sum(n for f, n in spans.items() if "times" in f.lower()) / total
-    return result
+        if end_page:
+            result["body_end_page"] = end_page
+            result["body_on_first_page"] = end_page == 1
+        label_page = next((i + 1 for i, t in enumerate(raw_pages)
+                           if any(REFERENCE_LABEL.match(line) for line in t.splitlines())), None)
+        if label_page is None:
+            # Without a standalone label, locate the first reference entry instead.
+            head = normalized(sections.get("references", "")).split()
+            for start in range(0, max(len(head) - 6, 0), 3):
+                window = " ".join(head[start:start + 6])
+                hits = [i for i, page in enumerate(pages) if window in page]
+                if hits:
+                    label_page = hits[0] + 1
+                    break
+        if label_page and end_page:
+            result["references_start_page"] = label_page
+            result["references_after_body"] = label_page > end_page
+        if not len(document):
+            return result
+        first = document[0]
+        width, height = first.rect.width, first.rect.height
+        result["pdf_header_fields_found"] = len(_header_labels(first, rawdict0, pymupdf.Rect(0, 0, width, .35 * height)))
+        images = [pymupdf.Rect(info["bbox"]) & first.rect for info in imginfo0]
+        if any(b.width * b.height > .4 * width * height for b in images):
+            result["page_is_image"] = True  # a flattened page hides any emblem; leave the check unknown
+        else:
+            box = emblem_box(first, rawdict=rawdict0)
+            result["image_top_right"] = box is not None
+            if box is not None:
+                result["top_right_image_box"] = [round(v, 1) for v in box]
+                result["top_right_image_aspect"] = box.width / max(box.height, 1e-6)
+        spans = Counter()
+        for block in rawdict0["blocks"]:
+            for line in block.get("lines", []):
+                for span in line["spans"]:
+                    text = "".join(c["c"] for c in span["chars"])
+                    if text.strip():
+                        spans[span["font"]] += len(text)
+        total = sum(spans.values())
+        named = sum(n for f, n in spans.items() if not f.startswith("CIDFont"))
+        if total and named / total > .5:
+            result["pdf_times_share"] = sum(n for f, n in spans.items() if "times" in f.lower()) / total
+        return result
+    finally:
+        if owned:
+            document.close()
 
 
 DESCRIPTIONS = {
@@ -518,13 +799,13 @@ def write_report(output, summary, agreement, rows, penalties, comparison):
     (output / "REPORT.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def paper_checks(word, pdf, sections):
+def paper_checks(word, pdf, sections, *, pdf_cache=None):
     """Every check for one paper; Word supplies declared formatting, the PDF what graders saw."""
     row = {}
     if word is not None and Path(word).exists():
         row.update(word_checks(word))
-    if pdf is not None and Path(pdf).exists():
-        row.update(pdf_checks(pdf, sections))
+    if pdf is not None and (pdf_cache is not None or Path(pdf).exists()):
+        row.update(pdf_checks(pdf, sections, pdf_cache=pdf_cache))
     if "pdf_times_share" in row:
         # The rendered PDF is what graders saw; Word is used only when the PDF fonts are unnamed.
         row["font_source"] = "pdf"

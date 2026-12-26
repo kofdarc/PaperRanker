@@ -13,6 +13,7 @@ from final_model import train
 from format_rules import CHECKS
 from grade import assess, collect, human_flags, likely_ranks, place, report, write_rows
 from tests.test_final_model import fixture
+from tests.test_text_pipeline import broken_page_tree
 from tests.test_format_rules import BODY, compliant_body, docx, paragraph
 
 
@@ -165,6 +166,57 @@ class UnreadablePaperTests(unittest.TestCase):
         self.assertIsNotNone(bad["rank"])
         self.assertIn("The PDF file contains no readable text", bad["review"][0])
         self.assertIn("graded from the Word file only", bad["review"][0])
+
+    def test_cut_off_pdf_is_not_graded_on_the_pages_that_survive(self):
+        document = pymupdf.open()
+        for _ in range(4):
+            document.new_page().insert_textbox(pymupdf.Rect(72, 72, 540, 770), " ".join([BODY] * 6), fontsize=10)
+        whole = document.tobytes()
+        document.close()
+        pdf, word = self.root / "bad" / "paper.pdf", docx(self.root / "bad", compliant_body())
+        reason = "The PDF file is damaged or is not a real PDF"
+        for content in (whole[:len(whole) // 2], broken_page_tree(whole)):
+            pdf.write_bytes(content)
+            with self.assertRaises(grade.UnreadablePaper) as raised:
+                grade.read_texts(dict(pdf=pdf))
+            self.assertIn(reason, raised.exception.problems["pdf"])
+            rows, _ = assess(dict(self.good, bad=dict(pdf=pdf)), self.model, self.run, 70, 10, error=1)
+            self.assertEqual((rows[-1]["paper"], rows[-1]["rank"]), ("bad", None))
+            self.assertIn(reason, rows[-1]["not_graded"])
+            # With a readable Word file the paper is graded from it, and the PDF's problem is reported.
+            rows, _ = assess(dict(self.good, bad=dict(word=word, pdf=pdf)), self.model, self.run, 70, 10, error=1)
+            bad = next(r for r in rows if r["paper"] == "bad")
+            self.assertIsNotNone(bad["rank"])
+            self.assertIn(reason, bad["review"][0])
+
+    def test_encrypted_pdf_and_single_open_pdf_cache_parity(self):
+        enc = self.root / "bad" / "encrypted.pdf"
+        doc = pymupdf.open()
+        doc.new_page().insert_text((72, 72), "Confidential text that requires a password.")
+        doc.save(enc, encryption=pymupdf.PDF_ENCRYPT_AES_256, user_pw="secret", owner_pw="owner")
+        doc.close()
+        rows, _ = assess(dict(self.good, bad=dict(pdf=enc)), self.model, self.run, 70, 10, error=1)
+        self.assertEqual((rows[-1]["paper"], rows[-1]["rank"]), ("bad", None))
+        self.assertIn("The PDF file is password-protected", rows[-1]["not_graded"])
+
+        paired = {}
+        for name, files in self.good.items():
+            pdf = pdf_paper(self.root / name, " ".join([BODY] * 4) + "\n\nReferences:\nAuthor. Title. 2024.")
+            paired[name] = dict(word=files["word"], pdf=pdf)
+        real_open = pymupdf.open
+        open_calls = []
+
+        def counting_open(*args, **kwargs):
+            open_calls.append(args[0] if args else None)
+            return real_open(*args, **kwargs)
+
+        with mock.patch.object(pymupdf, "open", side_effect=counting_open):
+            cached_rows, _ = assess(paired, self.model, self.run, 70, 10, error=1)
+        self.assertEqual(len(open_calls), len(paired))
+        real_pc = grade.paper_checks
+        with mock.patch.object(grade, "paper_checks", side_effect=lambda w, p, s: real_pc(w, p, s)):
+            standalone_rows, _ = assess(paired, self.model, self.run, 70, 10, error=1)
+        self.assertEqual(cached_rows, standalone_rows)
 
     def test_too_few_readable_papers_and_unforeseen_check_failures(self):
         bad = dict(word=damaged(self.root / "bad", "paper.docx"))

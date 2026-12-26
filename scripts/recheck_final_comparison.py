@@ -84,7 +84,7 @@ def recheck(papers, weights, output, tolerance):
         raise SystemExit("These final-test papers do not match the committed committee-years or paper count; "
                          "stopping before any score is computed.")
 
-    scorer = ranker._load()  # the grading tool's CPU loader, the same path grade.py uses
+    scorer = ranker._load("cpu")  # the grading tool's loader, on the CPU whatever this machine has
     values = np.asarray(scorer([body_text(r["sections"]) for r in records]), dtype=float)
     if values.shape != (len(records),) or not np.isfinite(values).all():
         raise SystemExit("The encoder did not return one finite score per final-test paper.")
@@ -94,7 +94,7 @@ def recheck(papers, weights, output, tolerance):
     largest = max(abs(gap) for gap in gaps.values())
     report = dict(
         purpose="independent re-check of the committed final-test comparison; not a second test, chooses nothing",
-        committed_record=CONFIRMATION.as_posix(), weights_sha256=ranker.spec["weights_sha256"], device="cpu",
+        committed_record=CONFIRMATION.as_posix(), weights_sha256=ranker.spec["weights_sha256"], device=ranker.device,
         test_papers=len(records), committee_years=len(groups), families=len(set(data["family"])),
         intervals="95% bootstrap over committee families (2,000 resamples, seed 20261126), as pooled_eval",
         recomputed=dict(M4=summarise(data, m4, groups), differences={"M4 - M1": difference(data, m4, m1, groups)},

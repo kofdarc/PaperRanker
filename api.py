@@ -10,7 +10,8 @@ fallback, why.
 
 Run locally:  uvicorn api:app --host 127.0.0.1 --port 8000 --no-access-log
 Environment:  PAPERGRADER_ENCODER (weights folder, default artifacts/finetune/final),
-              PAPERGRADER_RIDGE_ONLY=1 (rank with the ridge even if the encoder is available)
+              PAPERGRADER_RIDGE_ONLY=1 (rank with the ridge even if the encoder is available),
+              PAPERGRADER_DEVICE=auto|cpu|cuda|mps (compute device for the encoder, default auto)
 Docs page:    http://127.0.0.1:8000/docs
 """
 
@@ -149,6 +150,7 @@ class Health(BaseModel):
     fallback_reason: Optional[str] = Field(None, description="Why the ridge ranks instead of the encoder")
     encoder_loaded: bool = Field(False, description="Whether the encoder is in memory (it loads on the first request)")
     encoder_weights_sha256: Optional[str] = None
+    device: Optional[str] = Field(None, description="Compute device running the encoder once loaded (cuda, mps, or cpu)")
     model_sha256: str
     trained_on_papers: int
     trained_on_committee_years: int
